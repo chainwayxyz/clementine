@@ -1,24 +1,24 @@
 //! # Clementine 🍊
 //!
-//! This is Clementine, Citrea's BitVM based trust-minimized two-way peg program.
+//! This is Clementine, Citrea's trust-minimized two-way peg program.
 //!
 //! Clementine binary acts as a server for the every actor. An entity should
 //! spawn multiple actor servers that it needs, in different processes. Meaning
 //! Clementine binary should be run multiple times with different arguments.
 
-use bitcoincore_rpc::RpcApi;
-use bridge_circuit_host::sp1::Backend;
 use clementine_core::{
     actor::Actor,
-    bitvm_client::bitvm_cache,
+    aggregator,
     citrea::CitreaClient,
-    cli::{self, get_cli_args, get_config, Command},
+    cli::{get_cli_args, get_config},
+    config::ActorRole,
     database::Database,
-    extended_bitcoin_rpc::ExtendedBitcoinRpc,
-    servers::{
-        create_aggregator_grpc_server, create_operator_grpc_server, create_verifier_grpc_server,
-    },
+    identity::print_identity,
+    node::requirements::check_general_requirements,
+    node::server::bind_configured_listener,
+    operator, signer,
     utils::{initialize_logger, initialize_telemetry},
+    watchtower,
 };
 use std::str::FromStr;
 use tracing::{level_filters::LevelFilter, Level};
@@ -41,11 +41,6 @@ async fn main() {
     initialize_logger(level_filter).expect("Failed to initialize logger.");
 
     let config = get_config(args.clone());
-    // BitVM scripts depend on the network's bridge program.
-    let bridge_program_key = *config
-        .protocol_paramset()
-        .bridge_program_key()
-        .expect("Unsupported network");
 
     if let Some(telemetry) = &config.telemetry {
         if let Err(e) = initialize_telemetry(telemetry) {
@@ -53,100 +48,48 @@ async fn main() {
         }
     }
 
-    config
-        .check_general_requirements()
+    print_identity(&config);
+
+    check_general_requirements(&config)
         .await
         .expect("Configuration is invalid");
-    Backend::from_env()
-        .and_then(bridge_circuit_host::sp1::check_programs)
-        .expect("SP1_PROVER does not match the compiled programs");
 
-    // Load the BitVM cache on startup.
-    tracing::info!("Loading BitVM cache...");
-    bitvm_cache(&bridge_program_key).expect("Failed to load BitVM cache");
+    let role = args.command.actor();
+    Database::hold_process_lock(&config, &format!("clementine {role}"))
+        .await
+        .unwrap_or_else(|e| panic!("Can't lock the database: {e}"));
 
     tracing::info!("Running schema script...");
-    Database::run_schema_script(&config, matches!(args.command, Command::Verifier))
+    Database::run_schema_script(&config)
         .await
         .expect("Can't run schema script");
 
-    let mut handle = match args.command {
-        Command::Verifier => {
-            tracing::info!("Starting verifier server...");
-            config
-                .check_mainnet_requirements(cli::Actor::Verifier)
-                .expect("Illegal configuration options!");
+    let database = Database::new(&config)
+        .await
+        .expect("Can't connect to the database");
+    database
+        .check_node_identity(
+            role,
+            Actor::new(config.secret_key, config.protocol_paramset.network).xonly_pk,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("Can't use the database: {e}"));
+    database.close().await;
 
-            create_verifier_grpc_server::<CitreaClient>(config.clone())
-                .await
-                .expect("Can't create verifier server")
-                .1
-        }
-        Command::Operator => {
-            tracing::info!("Starting operator server...");
-            config
-                .check_mainnet_requirements(cli::Actor::Operator)
-                .expect("Illegal configuration options!");
-
-            create_operator_grpc_server::<CitreaClient>(config.clone())
-                .await
-                .expect("Can't create operator server")
-                .1
-        }
-        Command::Aggregator => {
-            tracing::info!("Starting aggregator server...");
-            config
-                .check_mainnet_requirements(cli::Actor::Aggregator)
-                .expect("Illegal configuration options!");
-
-            create_aggregator_grpc_server(config.clone())
-                .await
-                .expect("Can't create aggregator server")
-                .1
-        }
-        Command::TestActor => {
-            let rpc = ExtendedBitcoinRpc::connect(
-                config.bitcoin_rpc_url.clone(),
-                config.bitcoin_rpc_user.clone(),
-                config.bitcoin_rpc_password.clone(),
-                None,
-            )
-            .await
-            .expect("Failed to connect to Bitcoin RPC");
-
-            // Test DB connection with running the schema script.
-            Database::run_schema_script(&config, true)
-                .await
-                .expect("Database connection failed");
-
-            // This also checks if Bitcoin connection is healthy or not.
-            let unspents = rpc
-                .list_unspent(None, None, None, None, None)
-                .await
-                .expect("Failed to get unspent outputs");
-            let mut addresses = vec![];
-            for unspent in unspents {
-                if let Some(address) = unspent.address {
-                    let serialized_address = address.assume_checked().to_string();
-
-                    if !addresses.contains(&serialized_address) {
-                        addresses.push(serialized_address);
-                    }
-                }
-            }
-            let address = Actor::new(config.secret_key, config.protocol_paramset.network).address;
-
-            println!("Configuration: {config:#?}");
-            println!("Bitcoin address: {address}");
-            println!("Bitcoin node addresses: {addresses:?}");
-
-            println!("DB connection is successful.");
-            println!("Bitcoin node connection is successful.");
-            println!("Your node is healthy and ready to run.");
-
-            std::process::exit(0);
-        }
-    };
+    tracing::info!("Starting {role} server...");
+    config
+        .validate_config(role)
+        .expect("Illegal configuration options!");
+    let listener = bind_configured_listener(&config)
+        .await
+        .expect("Can't bind the gRPC listener");
+    let (_, mut handle) = match role {
+        ActorRole::Signer => signer::serve::<CitreaClient>(config, listener).await,
+        ActorRole::Operator => operator::serve::<CitreaClient>(config, listener).await,
+        ActorRole::Aggregator => aggregator::serve::<CitreaClient>(config, listener).await,
+        ActorRole::Watchtower => watchtower::serve::<CitreaClient>(config, listener).await,
+    }
+    .unwrap_or_else(|e| panic!("Can't create {role} server: {e:?}"));
     println!("Server has started successfully.");
 
     handle.closed().await;

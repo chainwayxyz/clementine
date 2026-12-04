@@ -1,0 +1,45 @@
+[package]
+name = "clementine-extended-rpc"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+
+[features]
+default = []
+test-utils = ["dep:tempfile"]
+
+[dependencies]
+# Internal crates
+clementine-config = { path = "../clementine-config" }
+clementine-errors = { path = "../clementine-errors" }
+clementine-primitives = { path = "../clementine-primitives" }
+
+# Bitcoin
+bitcoincore-rpc = { workspace = true }
+# Same version bitcoincore-rpc uses, so its error types can be inspected for
+# retry classification (both resolve to a single crate).
+jsonrpc-async = "2.0.2"
+bitcoin = { workspace = true, features = ["serde", "base64"] }
+
+# Async/retry
+tokio = { workspace = true, features = ["time"] }
+tokio-retry = { workspace = true }
+async-trait = { workspace = true }
+
+# Auth
+secrecy = { workspace = true }
+
+# Error handling
+eyre = { workspace = true }
+tracing = { workspace = true }
+tempfile = { workspace = true, optional = true }
+
+# HTTP for mempool API
+reqwest = { workspace = true, features = ["json"] }
+# Used to detect transport-level EOF inside reqwest decode errors.
+hyper = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }

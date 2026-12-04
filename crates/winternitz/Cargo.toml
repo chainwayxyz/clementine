@@ -1,0 +1,27 @@
+[package]
+name = "winternitz"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+publish = false
+description = "Winternitz one-time signatures and Bitcoin Script verifiers"
+
+[features]
+default = ["script"]
+# Bitcoin Script signers and verifiers. Without it the crate has only the digit math, digit
+# signatures and digit verification, which the circuits use.
+script = ["dep:bitcoin-script"]
+# Script interpreter for tests. Production only needs script builders and signing.
+test-utils = ["script", "dep:bitcoin-scriptexec"]
+
+[dependencies]
+bitcoin = { workspace = true }
+bitcoin-script = { workspace = true, optional = true }
+bitcoin-scriptexec = { workspace = true, optional = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+bitcoin-scriptexec = { workspace = true }
+rand010 = { workspace = true }

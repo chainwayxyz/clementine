@@ -1,0 +1,10 @@
+[package]
+name = "clementine-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clementine-errors = { path = "../clementine-errors" }
+secrecy = { workspace = true }
+bitcoin = { workspace = true, features = ["serde", "base64"] }

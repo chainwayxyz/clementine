@@ -1,4 +1,4 @@
-name: Build And Test
+name: Build and Test
 
 on:
   push:
@@ -14,28 +14,24 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ (github.ref != 'refs/heads/main') }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_LOG: warn
   SP1_PROVER: mock
-  RUST_MIN_STACK: 33554432
-  PARTIAL_SIG_VERIFICATION: 1
-
-  CARGOFLAGS: --workspace --all-targets
-  CARGOFLAGS_ALL_FEATURES: --workspace --all-targets --all-features
 
 jobs:
-  # Compile check --------------------------------------------------------------
   release_check:
-    name: Release | All features | Check
+    name: Release compile check
     runs-on: ubicloud-standard-16
     timeout-minutes: 60
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-prerequisites
 
       - name: Restore Cargo cache
@@ -45,71 +41,15 @@ jobs:
           key: release-check
 
       - name: Check release compilation
-        run: cargo check $CARGOFLAGS_ALL_FEATURES --release
+        run: cargo check --locked --workspace --all-targets --all-features --release
 
-  release_build:
-    name: Release | No features | Compile and Test
-    runs-on: ubicloud-standard-4
-    timeout-minutes: 60
-    if: ${{ !github.event.pull_request.draft }}
-    env:
-      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/release/release-no-automation-test.log
-
-    services:
-      postgres:
-        image: postgres:latest
-        env:
-          POSTGRES_DB: clementine
-          POSTGRES_USER: clementine
-          POSTGRES_PASSWORD: clementine
-          POSTGRES_INITDB_ARGS: "-c shared_buffers=8GB -c max_connections=5000"
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/test-prerequisites
-
-      - name: Create test log directories
-        run: mkdir -p test-logs/release
-
-      - name: Restore Cargo cache
-        uses: ./.github/actions/cargo-cache
-        with:
-          add-job-id-key: "false"
-          key: ci-release-no-automation
-
-      - name: Compile in release mode
-        run: cargo build $CARGOFLAGS --profile ci-release
-
-      - name: Run no-automation tests # only one test for now
-        run: |
-          set -o pipefail
-          ./scripts/generate_certs.sh
-          cargo test --profile ci-release --features testing mock_citrea_run_truthful_manual_reimbursement -- --nocapture
-
-      - name: Upload test logs
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-no-automation-test-logs
-          path: test-logs/release/
-          retention-days: 7
-
-  # Full Tests -----------------------------------------------------------------
-  debug_build_test_all_features:
-    name: Debug | All features | Test
+  debug_unit_tests:
+    name: Debug unit tests
     runs-on: ubicloud-standard-16
     timeout-minutes: 60
 
     env:
-      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/debug/debug-all-features-test.log
+      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/debug/unit-test.log
 
     services:
       postgres:
@@ -122,68 +62,65 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U clementine"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-prerequisites
       - uses: ./.github/actions/test-prerequisites
 
-      - name: Create test log directories
+      - name: Create test log directory
         run: mkdir -p test-logs/debug
 
       - name: Restore Cargo cache
         uses: ./.github/actions/cargo-cache
         with:
           add-job-id-key: "false"
-          key: debug-all-features
+          key: debug-tests
 
       - name: Run unit tests
         id: unit_tests
         run: |
           set -o pipefail
-          ./scripts/generate_certs.sh
-          cargo test_unit 2>&1 | tee unit_test_output.log
+          cargo test_unit 2>&1 | tee test-logs/debug/unit-test-output.log
 
-      - name: Check for specific test failure and run generate_deposit_state
+      - name: Generate updated deposit state after a fixture mismatch
         if: failure()
         run: |
-          if grep -q "test builder::sighash::tests::test_bridge_contract_change ... FAILED" unit_test_output.log; then
-            echo "Found test_bridge_contract_change failure, running generate_deposit_state test"
-            cargo test generate_deposit_state $CARGOFLAGS_ALL_FEATURES -- --ignored
+          if grep -q "test protocol::sighash::bridge_contract_change_tests::test_bridge_contract_change ... FAILED" test-logs/debug/unit-test-output.log; then
+            cargo test --locked --workspace --all-targets --all-features generate_deposit_state -- --ignored --test-threads 1
           fi
 
-      - name: Upload deposit state artifact
+      - name: Upload updated deposit state
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deposit-state-debug
-          path: core/src/test/data/deposit_state_debug.bincode
+          path: core/src/test/data/deposit_state.bincode
           if-no-files-found: ignore
           retention-days: 1
 
-      - name: Run integration tests
-        run: cargo test_integration
-
-      - name: Upload test logs
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Collect and upload test diagnostics
+        if: failure() || cancelled()
+        uses: ./.github/actions/upload-test-diagnostics
         with:
-          name: debug-test-logs
-          path: test-logs/debug/
-          retention-days: 7
+          artifact-prefix: debug-unit-test
+          test-output-path: test-logs/debug/unit-test-output.log
+          logs-path: test-logs/debug/
+          database-dumps-path: test-db-dumps/debug/unit/
 
-  release_build_test_all_features:
-    name: Release | All features | Test
+  debug_integration_tests:
+    name: Debug integration tests
     runs-on: ubicloud-standard-16
-    timeout-minutes: 90
-    if: ${{ !github.event.pull_request.draft }}
+    timeout-minutes: 60
 
     env:
-      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/release/release-all-features-test.log
+      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/debug/integration-test.log
 
     services:
       postgres:
@@ -196,135 +133,48 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U clementine"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-prerequisites
       - uses: ./.github/actions/test-prerequisites
 
-      - name: Create test log directories
-        run: mkdir -p test-logs/release
+      - name: Create test log directory
+        run: mkdir -p test-logs/debug
 
       - name: Restore Cargo cache
         uses: ./.github/actions/cargo-cache
         with:
           add-job-id-key: "false"
-          key: ci-release-all-features
-
-      - name: Run unit tests
-        id: unit_tests
-        run: |
-          set -o pipefail
-          ./scripts/generate_certs.sh
-          cargo test_unit_release 2>&1 | tee unit_test_output.log
-
-      - name: Check for specific test failure and run generate_deposit_state
-        if: failure()
-        run: |
-          if grep -q "test builder::sighash::tests::test_bridge_contract_change ... FAILED" unit_test_output.log; then
-            echo "Found test_bridge_contract_change failure, running generate_deposit_state test"
-            cargo test --profile ci-release generate_deposit_state $CARGOFLAGS_ALL_FEATURES -- --ignored
-          fi
-
-      - name: Upload deposit state artifact
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: deposit-state-release
-          path: core/src/test/data/deposit_state_release.bincode
-          if-no-files-found: ignore
-          retention-days: 1
+          key: debug-tests
 
       - name: Run integration tests
-        run: cargo test_integration_release
+        run: |
+          set -o pipefail
+          cargo test_integration 2>&1 | tee test-logs/debug/integration-test-output.log
 
-      - name: Upload test logs
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Collect and upload test diagnostics
+        if: failure() || cancelled()
+        uses: ./.github/actions/upload-test-diagnostics
         with:
-          name: release-test-logs
-          path: test-logs/release/
-          retention-days: 7
+          artifact-prefix: debug-integration-test
+          test-output-path: test-logs/debug/integration-test-output.log
+          logs-path: test-logs/debug/
+          database-dumps-path: test-db-dumps/debug/integration/
 
-  real_sp1_watchtower_proof:
-    name: Release | Real SP1 watchtower proof
+  e2e_tests:
+    name: Debug E2E tests
     runs-on: ubicloud-standard-30
+    timeout-minutes: 40
 
     env:
-      SP1_PROVER: cpu
-      RUST_LOG: info
-
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/build-prerequisites
-
-      - name: Save/restore build artifacts
-        uses: ./.github/actions/cargo-cache
-        with:
-          add-job-id-key: "false"
-          key: real-sp1-ci-release
-
-      - uses: ./.github/actions/prepare-sp1-proving
-
-      - name: Verify production bridge proof binding and fixed metadata
-        run: |
-          # --all-features selects the development VK and excludes the production fixture.
-          cargo test --locked -p bridge-circuit-host --profile ci-release \
-            sp1::tests::real_bridge_proof_verifies_only_with_its_program_and_public_values -- --exact
-          cargo test --locked -p bridge-circuit-host --profile ci-release bitvm_verifier::tests
-
-      - name: Verify real watchtower challenge proof
-        run: |
-          # Production Groth16 VK is required. Do not enable use-test-vk:
-          # the guest under test is regtest-bridge-circuit.elf.
-          cargo test \
-            -p bridge-circuit-host \
-            --profile ci-release \
-            bridge_circuit_host::tests::operator_verifies_real_sp1_watchtower_challenge \
-            -- --exact --ignored --nocapture
-
-  # Matrix (Standalone) Tests --------------------------------------------------
-  standalone_tests:
-    name: Release | All features | Test ${{ matrix.description_suffix }}
-    runs-on: ubicloud-standard-8
-    timeout-minutes: 60
-    if: ${{ !github.event.pull_request.draft }}
-
-    env:
-      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/standalone/standalone-${{ matrix.test_name }}-test.log
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - test_script_name: additional_disprove_script_test_disrupted_payout_tx_block_hash
-            description_suffix: "Add. disprove disrupted payout tx blockhash path"
-            test_name: "additional-disrupted-payout"
-          - test_script_name: additional_disprove_script_test_disrupt_chal_sending_wts
-            description_suffix: "Add. disprove disrupted challenge sending watchtowers path"
-            test_name: "additional-disrupted-chal-sending-wts"
-          - test_script_name: additional_disprove_script_test_operator_forgot_wt_challenge
-            description_suffix: "Add. disprove operator forgot watchtower challenge path"
-            test_name: "additional-forgot-challenge"
-          - test_script_name: additional_disprove_script_test_disrupted_latest_block_hash
-            description_suffix: "Add. disprove disrupted latest blockhash path"
-            test_name: "additional-disrupted-latest-blockhash"
-          - test_script_name: additional_disprove_script_test_corrupted_public_input
-            description_suffix: "Add. disprove disrupted public input path"
-            test_name: "additional-corrupted-public-input"
-          - test_script_name: bitvm_disprove_scripts::disprove_script_test_healthy
-            description_suffix: "Disprove healthy path"
-            test_name: "disprove-healthy"
-          - test_script_name: bitvm_disprove_scripts::disprove_script_test_corrupted_assert
-            description_suffix: "Disprove disrupted assert path"
-            test_name: "disprove-corrupted-assert"
-          - test_script_name: citrea_deposit_and_withdraw_e2e
-            description_suffix: "E2E deposit and withdraw"
-            test_name: "citrea-deposit-and-withdraw"
+      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/e2e/e2e-tests.log
 
     services:
       postgres:
@@ -337,34 +187,79 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U clementine"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-prerequisites
       - uses: ./.github/actions/test-prerequisites
 
-      - name: Create test log directories
-        run: mkdir -p test-logs/standalone
+      - name: Create test log directory
+        run: mkdir -p test-logs/e2e
 
       - name: Restore Cargo cache
         uses: ./.github/actions/cargo-cache
         with:
           add-job-id-key: "false"
-          key: ci-release-all-features
+          key: debug-tests
 
-      - name: Run tests
+      - name: Run E2E tests
         run: |
-          ./scripts/generate_certs.sh
-          cargo test ${{ matrix.test_script_name }} $CARGOFLAGS_ALL_FEATURES --profile ci-release -- --ignored --nocapture
+          set -euo pipefail
 
-      - name: Upload test logs
+          E2E_FILTER='test::citrea_e2e_tests::'
+          # Fail instead of silently succeeding when a stale filter matches no test.
+          cargo test --locked --package clementine-core --lib --all-features "$E2E_FILTER" -- --ignored --list \
+            | grep -F "$E2E_FILTER"
+          cargo test --locked --package clementine-core --lib --all-features "$E2E_FILTER" \
+            -- --ignored --nocapture --test-threads "$(nproc)" \
+            2>&1 | tee test-logs/e2e/e2e-test-output.log
+
+      - name: Collect and upload test diagnostics
         if: failure() || cancelled()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: ./.github/actions/upload-test-diagnostics
         with:
-          name: standalone-test-logs-${{ matrix.test_name }}
-          path: test-logs/standalone/
-          retention-days: 7
+          artifact-prefix: e2e-test
+          test-output-path: test-logs/e2e/e2e-test-output.log
+          logs-path: test-logs/e2e/
+          database-dumps-path: test-db-dumps/e2e/
+
+  real_sp1_watchtower_proof:
+    name: Release | Real SP1 watchtower proof
+    runs-on: ubicloud-standard-30
+    timeout-minutes: 90
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+
+    env:
+      SP1_PROVER: cpu
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-prerequisites
+
+      - name: Restore Cargo cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          add-job-id-key: "false"
+          key: real-sp1-watchtower-release
+
+      - uses: ./.github/actions/prepare-sp1-proving
+
+      - name: Verify real watchtower challenge proof
+        run: |
+          set -euo pipefail
+          # The guest under test is regtest-operator-kickoff-challenge.elf, which verifies the
+          # watchtower proof with SP1's production Groth16 key.
+          TEST_FILTER='operator_kickoff_challenge_host::tests::operator_verifies_real_watchtower_challenge'
+          # Fail instead of silently succeeding when a stale filter matches no test.
+          cargo test --locked -p bridge-circuit-host --release "$TEST_FILTER" -- --exact --ignored --list \
+            | grep -F "$TEST_FILTER"
+          cargo test --locked -p bridge-circuit-host --release "$TEST_FILTER" \
+            -- --exact --ignored --nocapture

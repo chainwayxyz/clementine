@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 
-use crate::common::{zkvm::ZkvmGuest, BuildNetwork, BUILD_NETWORK};
+use crate::common::{get_network, zkvm::ZkvmGuest};
 
 pub mod mmr_guest;
 pub mod mmr_native;
@@ -76,8 +76,15 @@ pub fn header_chain_circuit(guest: &impl ZkvmGuest) {
             genesis_state
         }
         HeaderChainPrevProofType::PrevProof(prev_proof) => {
-            assert_eq!(prev_proof.method_id, input.method_id, "Method ID mismatch, the input method ID must match the previous proof's method ID to ensure the same circuit is always used. Previous proof method ID: {:?}, input method ID: {:?}", prev_proof.method_id, input.method_id);
-            guest.verify(input.method_id, &prev_proof);
+            assert_eq!(
+                prev_proof.method_id, input.method_id,
+                "Method ID mismatch, the input method ID must match the previous proof's method ID to ensure the same circuit is always used. Previous proof method ID: {:?}, input method ID: {:?}",
+                prev_proof.method_id, input.method_id
+            );
+            guest.verify(
+                input.method_id,
+                &borsh::to_vec(&prev_proof).expect("Serialization to vec is infallible"),
+            );
             genesis_state_hash = prev_proof.genesis_state_hash;
             prev_proof.chain_state
         }
@@ -114,23 +121,29 @@ pub struct NetworkConstants {
     pub max_target_bytes: [u8; 32],
 }
 
-const IS_REGTEST: bool = matches!(BUILD_NETWORK, BuildNetwork::Regtest);
-const IS_TESTNET4: bool = matches!(BUILD_NETWORK, BuildNetwork::Testnet4);
+pub const NETWORK_TYPE: &str = get_network();
+
+// Const evaluation of network type from environment
+const IS_REGTEST: bool = matches!(NETWORK_TYPE.as_bytes(), b"regtest");
+const IS_TESTNET4: bool = matches!(NETWORK_TYPE.as_bytes(), b"testnet4");
 const MINIMUM_WORK_TESTNET: U256 =
     U256::from_be_hex("0000000000000000000000000000000000000000000000000000000100010001");
 
 /// Network constants for the Bitcoin network configuration.
 ///
-/// Determines the maximum target and difficulty bits for [`BUILD_NETWORK`].
+/// Determines the maximum target and difficulty bits based on the `BITCOIN_NETWORK`
+/// environment variable. Supports mainnet, testnet4, signet, and regtest networks.
 ///
 /// ## Network-Specific Values
 ///
 /// - **Mainnet/Testnet4**: `max_bits = 0x1D00FFFF` (standard Bitcoin difficulty)
 /// - **Signet**: `max_bits = 0x1E0377AE` (custom signet difficulty)
 /// - **Regtest**: `max_bits = 0x207FFFFF` (minimal difficulty for testing)
+///
+/// Defaults to mainnet configuration if no environment variable is set.
 pub const NETWORK_CONSTANTS: NetworkConstants = {
-    match BUILD_NETWORK {
-        BuildNetwork::Signet => NetworkConstants {
+    match option_env!("BITCOIN_NETWORK") {
+        Some(n) if matches!(n.as_bytes(), b"signet") => NetworkConstants {
             max_bits: 0x1E0377AE,
             max_target: U256::from_be_hex(
                 "00000377AE000000000000000000000000000000000000000000000000000000",
@@ -140,7 +153,7 @@ pub const NETWORK_CONSTANTS: NetworkConstants = {
                 0, 0, 0, 0, 0, 0,
             ],
         },
-        BuildNetwork::Regtest => NetworkConstants {
+        Some(n) if matches!(n.as_bytes(), b"regtest") => NetworkConstants {
             max_bits: 0x207FFFFF,
             max_target: U256::from_be_hex(
                 "7FFFFF0000000000000000000000000000000000000000000000000000000000",
@@ -150,7 +163,7 @@ pub const NETWORK_CONSTANTS: NetworkConstants = {
                 0, 0, 0, 0, 0, 0,
             ],
         },
-        BuildNetwork::Mainnet | BuildNetwork::Testnet4 => NetworkConstants {
+        Some(n) if matches!(n.as_bytes(), b"testnet4") => NetworkConstants {
             max_bits: 0x1D00FFFF,
             max_target: U256::from_be_hex(
                 "00000000FFFF0000000000000000000000000000000000000000000000000000",
@@ -160,6 +173,28 @@ pub const NETWORK_CONSTANTS: NetworkConstants = {
                 0, 0, 0, 0, 0, 0,
             ],
         },
+        Some(n) if matches!(n.as_bytes(), b"mainnet") => NetworkConstants {
+            max_bits: 0x1D00FFFF,
+            max_target: U256::from_be_hex(
+                "00000000FFFF0000000000000000000000000000000000000000000000000000",
+            ),
+            max_target_bytes: [
+                0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0,
+            ],
+        },
+        // Default to mainnet for None
+        None => NetworkConstants {
+            max_bits: 0x1D00FFFF,
+            max_target: U256::from_be_hex(
+                "00000000FFFF0000000000000000000000000000000000000000000000000000",
+            ),
+            max_target_bytes: [
+                0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0,
+            ],
+        },
+        _ => panic!("Unsupported network"),
     }
 };
 
@@ -170,9 +205,9 @@ pub const NETWORK_CONSTANTS: NetworkConstants = {
 /// - **Custom signet**: Uses 10-second block time, so 60 * 24 * 14 = 20,160 seconds
 ///
 /// See: <https://github.com/chainwayxyz/bitcoin/releases/tag/v29-ten-secs-blocktime-tag>
-const EXPECTED_EPOCH_TIMESPAN: u32 = match BUILD_NETWORK {
-    BuildNetwork::Signet => 60 * 24 * 14,
-    BuildNetwork::Mainnet | BuildNetwork::Testnet4 | BuildNetwork::Regtest => 60 * 60 * 24 * 14,
+const EXPECTED_EPOCH_TIMESPAN: u32 = match option_env!("BITCOIN_NETWORK") {
+    Some(n) if matches!(n.as_bytes(), b"signet") => 60 * 24 * 14,
+    _ => 60 * 60 * 24 * 14,
 };
 
 /// Number of blocks in a difficulty adjustment epoch.
@@ -612,7 +647,7 @@ fn target_to_bits(target: &[u8; 32]) -> u32 {
 ///
 /// ## Algorithm
 ///
-/// 1. Calculate actual timespan: `last_timestamp - epoch_start_time`
+/// 1. Calculate actual timespan: `last_timestamp.saturating_sub(epoch_start_time)`
 /// 2. Clamp timespan to [expected/4, expected*4] to limit adjustment range
 /// 3. New target = old target * actual_timespan / expected_timespan
 /// 4. Ensure new target doesn't exceed network maximum
@@ -631,7 +666,16 @@ fn calculate_new_difficulty(
     last_timestamp: u32,
     current_target: u32,
 ) -> [u8; 32] {
-    let actual_timespan = (last_timestamp.saturating_sub(epoch_start_time))
+    // `saturating_sub` because timestamps are not monotonic: a block only has to beat the median of
+    // the previous 11, so the last block of an epoch can legally carry a lower timestamp than the
+    // first. Bitcoin Core computes this as a signed value and clamps a negative timespan up to
+    // `nPowTargetTimespan / 4`; saturating to 0 lands in the same clamp branch. A `u32` wrap would
+    // instead produce ~2^32 and clamp the other way, to `timespan * 4`, diverging from consensus by
+    // a factor of 16 on the target.
+    // See `CalculateNextWorkRequired`:
+    // https://github.com/bitcoin/bitcoin/blob/ee42d59d4de970769ebabf77b89ff4269498f61e/src/pow.cpp
+    let actual_timespan = last_timestamp
+        .saturating_sub(epoch_start_time)
         .clamp(EXPECTED_EPOCH_TIMESPAN / 4, EXPECTED_EPOCH_TIMESPAN * 4);
 
     let current_target_bytes = bits_to_target(current_target);
@@ -803,17 +847,6 @@ mod tests {
     }
 
     #[test]
-    fn test_retarget_signed_time_and_clamps() {
-        let bits = 0x1c123456;
-        let expected = U256::from_be_bytes(bits_to_target(bits))
-            .wrapping_div(&U256::from(4u64))
-            .to_be_bytes();
-        for (first, last) in [(2_000_000, 1_000_000), (u32::MAX, 0), (1, 1)] {
-            assert_eq!(calculate_new_difficulty(first, last, bits), expected);
-        }
-    }
-
-    #[test]
     fn test_early_median_time_past() {
         let mut times = [0; 11];
         times[0] = 100;
@@ -982,6 +1015,14 @@ mod tests {
             let bits = target_to_bits(&new_target_bytes);
             assert_eq!(bits, end_target);
         }
+    }
+
+    #[test]
+    fn test_negative_epoch_timespan_clamps_like_bitcoin_core() {
+        let start_target = 0x1d00ffff;
+        let negative = calculate_new_difficulty(1_000, 0, start_target);
+        let zero = calculate_new_difficulty(1_000, 1_000, start_target);
+        assert_eq!(negative, zero);
     }
 
     #[test]

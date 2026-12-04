@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-use vergen_git2::{Build, Cargo, Emitter, Git2, Rustc, Sysinfo};
+use vergen_git2::{Cargo, Emitter, Git2, Rustc};
 
 fn trim_ascii_end(s: &str) -> &str {
     let trimmed_len = s
@@ -33,7 +33,7 @@ fn compile_protobuf() {
         return;
     };
 
-    let proto_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rpc/");
+    let proto_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/proto/");
     let protos = &["clementine.proto"];
 
     let proto_files: Vec<String> = protos
@@ -56,38 +56,40 @@ fn compile_protobuf() {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
-        .out_dir("./src/rpc")
+        .out_dir("./src/proto")
         .compile_protos(
             &proto_files,
             &[proto_root
                 .to_str()
                 .expect("proto_root is not a valid path")
-                .to_string()],
+                .to_owned()],
         )
         .expect("Failed to compile protos");
 }
 
 fn main() {
     compile_protobuf();
-    let build = Build::all_build();
     let cargo = Cargo::all_cargo();
-    let git2 = Git2::all()
+    // Release builds must be reproducible: emit only values fixed by the commit, not
+    // build time, host info, or clone-dependent git data (branch, count, describe, dirty).
+    let git2 = Git2::builder()
         .local_repo_path(PathBuf::from("..")) // .git folder is in the workspace folder
+        .sha(false)
+        .commit_date(true)
+        .commit_timestamp(true)
+        .commit_author_name(true)
+        .commit_author_email(true)
+        .commit_message(true)
         .build();
     let rustc = Rustc::all_rustc();
-    let si = Sysinfo::all_sysinfo();
 
     Emitter::default()
-        .add_instructions(&build)
-        .expect("Failed to add build instructions")
         .add_instructions(&cargo)
         .expect("Failed to add cargo instructions")
         .add_instructions(&git2)
         .expect("Failed to add git instructions")
         .add_instructions(&rustc)
         .expect("Failed to add rustc instructions")
-        .add_instructions(&si)
-        .expect("Failed to add sysinfo instructions")
         .emit()
         .expect("Failed to emit vergen");
 }

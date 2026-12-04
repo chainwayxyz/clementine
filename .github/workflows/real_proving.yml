@@ -1,6 +1,6 @@
-# Manual only (Actions → Real proving → Run workflow): proofs are paid requests on
-# Succinct's prover network. `main` has a workflow at this path, so another branch can run
-# its own version with `gh workflow run real_proving.yml --ref <branch>`.
+# Proves on Succinct's SP1 prover network with the `NETWORK_PRIVATE_KEY` secret.
+#
+# Manual only (Actions → Real proving → Run workflow): network proving costs.
 
 name: Real proving
 
@@ -8,33 +8,28 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: read
   contents: read
 
-# Queue a second run instead of cancelling one that has already paid for proofs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_LOG: warn,sp1_sdk=info
-  RUST_MIN_STACK: 33554432
-  PARTIAL_SIG_VERIFICATION: 1
+  RUST_LOG: warn
   SP1_PROVER: network
 
 jobs:
-  real_proving_e2e:
-    name: Real proof | Disprove e2e tests
-    runs-on: ubicloud-standard-16
-    timeout-minutes: 240
+  e2e_tests:
+    name: Garbled challenge e2e tests
+    runs-on: ubicloud-standard-30
+    timeout-minutes: 300
 
     env:
-      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/real-proving/real-proving-test.log
-      # Production programs: integration-tests without testing, which enables use-test-vk.
-      CARGO_TEST: cargo test --locked --profile ci-release -p clementine-core --lib --features integration-tests
-      # The healthy and corrupted assert tests.
-      E2E_FILTER: test::bitvm_disprove_scripts::disprove_script_test_
+      INFO_LOG_FILE: ${{ github.workspace }}/test-logs/e2e/e2e-tests.log
+      # Debug profile (no --release). Own cache key: this job proves with SP1_PROVER=network,
+      # unlike the Build and Test debug jobs.
+      CARGO_TEST_BINARIES: cargo test --locked --package clementine-core --lib --all-features
 
     services:
       postgres:
@@ -47,59 +42,50 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U clementine"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: ./.github/actions/build-prerequisites
       - uses: ./.github/actions/test-prerequisites
-        with:
-          bitvm-cache-key: sp1-bitvm-prod
 
       - name: Create test log directory
-        run: mkdir -p test-logs/real-proving
+        run: mkdir -p test-logs/e2e
 
       - name: Restore Cargo cache
         uses: ./.github/actions/cargo-cache
         with:
           add-job-id-key: "false"
-          key: real-proving
-          cache-on-failure: "true"
+          key: real-proving-e2e
 
       - name: Compile tests
-        run: $CARGO_TEST --no-run
-
-      - name: Check network prover key
-        env:
-          NETWORK_PRIVATE_KEY: ${{ secrets.NETWORK_PRIVATE_KEY }}
         run: |
-          if [ -z "$NETWORK_PRIVATE_KEY" ]; then
-            echo "The NETWORK_PRIVATE_KEY secret is not set" >&2
-            exit 1
-          fi
+          set -euo pipefail
+          $CARGO_TEST_BINARIES --no-run
 
-      - name: Generate certificates
-        run: ./scripts/generate_certs.sh
-
-      # Test helpers wait for proofs without a time limit.
-      - name: Run real-proving e2e tests
-        timeout-minutes: 180
+      - name: Run challenge e2e tests
         env:
           NETWORK_PRIVATE_KEY: ${{ secrets.NETWORK_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          test "$($CARGO_TEST "$E2E_FILTER" -- --ignored --list | grep -cF "$E2E_FILTER")" -eq 2
-          # The tests run in parallel.
-          $CARGO_TEST "$E2E_FILTER" -- --ignored --nocapture \
-            2>&1 | tee test-logs/real-proving/test-output.log
+          E2E_FILTER='test::citrea_e2e_tests::bitvm_disprove_scripts::'
+          $CARGO_TEST_BINARIES "$E2E_FILTER" -- --ignored --list \
+            | grep -F "$E2E_FILTER"
+          $CARGO_TEST_BINARIES "$E2E_FILTER" \
+            -- --ignored --nocapture \
+            2>&1 | tee test-logs/e2e/e2e-test-output.log
 
-      - name: Upload test logs
+      - name: Collect and upload test diagnostics
         if: failure() || cancelled()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: ./.github/actions/upload-test-diagnostics
         with:
-          name: real-proving-test-logs
-          path: test-logs/real-proving/
-          retention-days: 7
+          artifact-prefix: real-proving-e2e
+          test-output-path: test-logs/e2e/e2e-test-output.log
+          logs-path: test-logs/e2e/
+          database-dumps-path: test-db-dumps/e2e/

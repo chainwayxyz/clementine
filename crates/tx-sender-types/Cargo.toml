@@ -1,0 +1,24 @@
+[package]
+name = "tx-sender-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+
+[features]
+default = []
+# Citrea-specific payload types.
+citrea = []
+# Clementine-specific tx-sender types (requires bitcoin).
+clementine = ["dep:bitcoin", "dep:sqlx", "sqlx"]
+# Enable sqlx derive support for DB-mapped types.
+sqlx = ["dep:sqlx"]
+
+[dependencies]
+serde = { workspace = true, features = ["alloc"] }
+bitcoin = { workspace = true, optional = true, features = ["serde", "base64"] }
+sqlx = { workspace = true, optional = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }

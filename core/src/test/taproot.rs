@@ -1,15 +1,15 @@
 use crate::actor::Actor;
-use crate::bitvm_client::SECP;
-use crate::builder::script::{CheckSig, SpendPath, SpendableScript};
-use crate::builder::transaction::input::SpendableTxIn;
-use crate::builder::transaction::output::UnspentTxOut;
-use crate::builder::transaction::{TransactionType, TxHandlerBuilder, DEFAULT_SEQUENCE};
-use crate::builder::{self};
-use crate::rpc::clementine::NormalSignatureKind;
+use crate::protocol::custom::{
+    builder as custom_builder, current_tx as custom_current_tx, input as custom_input,
+    named_leaf_descriptor, output as custom_output, output_from_script_leaves,
+    spendable_from_script_leaves,
+};
 use crate::test::common::*;
-use bitcoin::{Amount, TxOut};
-use bitcoincore_rpc::RpcApi;
-use std::sync::Arc;
+use bitcoin::Amount;
+use clementine_primitives::SECP;
+use tx_builder::output::create_taproot_address;
+use tx_builder::script::ScriptLeaf;
+use tx_builder::scripts::CheckSig;
 
 #[tokio::test]
 async fn create_address_and_transaction_then_sign_transaction() {
@@ -20,17 +20,10 @@ async fn create_address_and_transaction_then_sign_transaction() {
     let (xonly_pk, _) = config.secret_key.public_key(&SECP).x_only_public_key();
 
     // Prepare script and address.
-    let script = Arc::new(CheckSig::new(
-        // bitcoin::XOnlyPublicKey::from_slice(&tweaked_pk_script).unwrap(),
-        xonly_pk,
-    ));
-    let scripts: Vec<Arc<dyn SpendableScript>> = vec![script.clone()];
-    let (taproot_address, taproot_spend_info) = builder::address::create_taproot_address(
-        &scripts
-            .iter()
-            .map(|s| s.to_script_buf())
-            .collect::<Vec<_>>(),
-        None,
+    let script = ScriptLeaf::CheckSig(CheckSig::new(xonly_pk));
+    let (taproot_address, _) = create_taproot_address(
+        &[script.to_script_buf()],
+        Some(xonly_pk),
         config.protocol_paramset().network,
     );
 
@@ -40,44 +33,36 @@ async fn create_address_and_transaction_then_sign_transaction() {
         .await
         .unwrap();
 
-    let mut builder = TxHandlerBuilder::new(TransactionType::Dummy);
-    builder = builder.add_input(
-        NormalSignatureKind::OperatorSighashDefault,
-        SpendableTxIn::new(
-            utxo,
-            TxOut {
-                value: Amount::from_sat(1000),
-                script_pubkey: taproot_address.script_pubkey(),
-            },
-            scripts.clone(),
-            Some(taproot_spend_info.clone()),
-        ),
-        SpendPath::ScriptSpend(0),
-        DEFAULT_SEQUENCE,
+    let input = spendable_from_script_leaves(
+        0,
+        utxo,
+        Amount::from_sat(1000),
+        vec![script.clone()],
+        Some(xonly_pk),
     );
-
-    builder = builder.add_output(UnspentTxOut::new(
-        TxOut {
-            value: Amount::from_sat(330),
-            script_pubkey: taproot_address.script_pubkey(),
-        },
-        scripts,
-        Some(taproot_spend_info),
-    ));
-
-    let mut tx_handler = builder.finalize();
+    let (_, output) =
+        output_from_script_leaves(0, Amount::from_sat(330), vec![script], Some(xonly_pk));
+    let mut tx_handler = custom_builder(0)
+        .add_input(
+            custom_input(0),
+            input,
+            bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            named_leaf_descriptor(0, 0, bitcoin::TapSighashType::Default),
+        )
+        .add_output(custom_output(0), output)
+        .finalize();
 
     // Signer should be able to sign the new transaction.
     let signer = Actor::new(config.secret_key, config.protocol_paramset().network);
 
     signer
-        .tx_sign_and_fill_sigs(&mut tx_handler, &[], None)
+        .sign_schnorr(&mut tx_handler, None)
         .expect("failed to sign transaction");
 
     rpc.mine_blocks(1).await.unwrap();
 
     // New transaction should be OK to send.
-    rpc.send_raw_transaction(tx_handler.get_cached_tx())
+    rpc.send_raw_transaction(custom_current_tx(&tx_handler))
         .await
         .unwrap();
 }

@@ -3,14 +3,13 @@
 
 # include source files
 !/circuits-lib
+!/contracts
 !/.cargo
 !/sp1-circuits
-!/sp1-bitvm
-!/sp1-host
 !/bridge-circuit-host
 !/core
+!/crates
 !/scripts
-!/resources
 !Cargo.lock
 !Cargo.toml
 
@@ -23,6 +22,9 @@
 
 # exclude bitvm cache (for local builders who forgot to delete it)
 **/bitvm_cache*.bin
+
+# exclude local build outputs, such as sp1-circuits/*/target
+**/target
 
 # include devops files
 !/devops/**

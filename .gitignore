@@ -1,3 +1,5 @@
+bitvm_cache.bin
+bitvm_cache_dev.bin
 
 .DS_Store
 
@@ -7,15 +9,10 @@ target/
 /core/configs
 ./database
 .vscode
-.docker/db/data/
 *.log
 lcov.info
 lcov.json
-.docker/
 .idea/
 logs
 out.json*
-
-core/certs/
-bitvm_cache_sp1_*.bin
-__pycache__/
+**/test.dockerfile

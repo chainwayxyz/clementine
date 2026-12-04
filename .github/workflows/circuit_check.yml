@@ -16,12 +16,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  circuit_check:
-    name: SP1 Guest Program Key Check
+  # Guests are rebuilt in dependency order, so one job checks all of them.
+  circuit_rebuild_check:
+    name: SP1 guest rebuild check
     runs-on: ubicloud-standard-16
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check SP1 crypto patches
         run: python3 scripts/check-sp1-patches.py
@@ -31,17 +35,9 @@ jobs:
       - name: Rebuild all guests in the pinned SP1 image
         run: python3 scripts/build_sp1_guests.py
 
-      - name: Verify committed guests and program keys are unchanged
+      - name: Compare against the checked-in ELFs and program keys
         run: |
-          if ! git diff --exit-code -- sp1-circuits/elfs circuits-lib/src/common/sp1_programs.rs; then
-            echo "This PR has altered the guest build output. Run scripts/build_sp1_guests.py and commit the updated artifacts."
+          if ! git diff --exit-code -- sp1-circuits/elfs circuits-lib/src/generated; then
+            echo "The guest build output changed. Run scripts/build_sp1_guests.py and commit the result."
             exit 1
           fi
-
-      - name: Upload rebuilt guests on mismatch
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: rebuilt-sp1-guests
-          path: sp1-circuits/elfs/
-          retention-days: 7

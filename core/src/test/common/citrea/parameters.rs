@@ -1,16 +1,13 @@
 //! # Parameter Builder For Citrea Requests
 
-use crate::builder;
-use crate::builder::script::SpendPath;
-use crate::builder::transaction::TransactionType;
+use crate::citrea::transaction_for_clementine_actors;
 use crate::citrea::Bridge::MerkleProof as CitreaMerkleProof;
 use crate::citrea::Bridge::Transaction as CitreaTransaction;
-use crate::constants::NON_STANDARD_V3;
-use crate::errors::BridgeError;
-use crate::extended_bitcoin_rpc::ExtendedBitcoinRpc;
-use crate::rpc::clementine::NormalSignatureKind;
+use crate::constants::V3;
+use crate::protocol;
+use crate::protocol::ids::TransactionType;
+use crate::protocol::tx::payout::{PayoutInput, PayoutOutput};
 use crate::test::common::citrea::bitcoin_merkle::BitcoinMerkleTree;
-use crate::UTXO;
 use alloy::primitives::{Bytes, FixedBytes, Uint};
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::sha256;
@@ -18,7 +15,12 @@ use bitcoin::hashes::Hash;
 use bitcoin::taproot;
 use bitcoin::{Block, Transaction, Txid};
 use bitcoincore_rpc::RpcApi;
+use clementine_errors::BridgeError;
+use clementine_extended_rpc::ExtendedBitcoinRpc;
+use clementine_primitives::UTXO;
 use eyre::Context;
+use tx_builder::witness::WitnessInput;
+use tx_builder::witness_material::WitnessMaterialExt;
 
 /// Returns merkle proof for a given transaction (via txid) in a block.
 fn get_block_merkle_proof(
@@ -53,73 +55,21 @@ fn get_block_merkle_proof(
     let merkle_tree = BitcoinMerkleTree::new(txids.clone());
     let witness_idx_path = merkle_tree.get_idx_path(txid_index.try_into().unwrap());
 
-    let _root = merkle_tree.calculate_root_with_merkle_proof(
-        txids[txid_index],
-        txid_index.try_into().unwrap(),
-        witness_idx_path.clone(),
-    );
-
     Ok((txid_index, witness_idx_path.into_iter().flatten().collect()))
 }
 
+/// The Bridge contract's encoding of `transaction`, which matches ClementineActors'.
 fn get_transaction_details_for_citrea(
     transaction: &Transaction,
 ) -> Result<CitreaTransaction, BridgeError> {
-    let version = (transaction.version.0 as u32).to_le_bytes();
-    let flag: u16 = 1;
-
-    let vin = [
-        vec![transaction.input.len() as u8],
-        transaction
-            .input
-            .iter()
-            .map(|x| bitcoin::consensus::serialize(&x))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flatten()
-            .collect::<Vec<u8>>(),
-    ]
-    .concat();
-
-    let vout = [
-        vec![transaction.output.len() as u8],
-        transaction
-            .output
-            .iter()
-            .map(|x| bitcoin::consensus::serialize(&x))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flatten()
-            .collect::<Vec<u8>>(),
-    ]
-    .concat();
-
-    let witness: Vec<u8> = transaction
-        .input
-        .iter()
-        .map(|param| {
-            let mut raw = Vec::new();
-            param
-                .witness
-                .consensus_encode(&mut raw)
-                .map_err(|e| eyre::eyre!("Can't encode param: {}", e))?;
-
-            Ok::<Vec<u8>, BridgeError>(raw)
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<u8>>();
-
-    let locktime = bitcoin::consensus::serialize(&transaction.lock_time);
-    let locktime: [u8; 4] = locktime.try_into().unwrap();
+    let tx = transaction_for_clementine_actors(transaction)?;
     Ok(CitreaTransaction {
-        version: FixedBytes::from(version),
-        flag: FixedBytes::from(flag),
-        vin: Bytes::copy_from_slice(&vin),
-        vout: Bytes::copy_from_slice(&vout),
-        witness: Bytes::copy_from_slice(&witness),
-        locktime: FixedBytes::from(locktime),
+        version: tx.version,
+        flag: tx.flag,
+        vin: tx.vin,
+        vout: tx.vout,
+        witness: tx.witness,
+        locktime: tx.locktime,
     })
 }
 
@@ -224,30 +174,31 @@ pub async fn get_citrea_safe_withdraw_params(
         false,
     )?;
 
-    let txin = builder::transaction::input::SpendableTxIn::new(
+    let txin = protocol::SpendableTxIn::new(
         withdrawal_dust_utxo.outpoint,
         withdrawal_dust_utxo.txout.clone(),
         vec![],
         None,
     );
 
-    let unspent_txout =
-        builder::transaction::output::UnspentTxOut::from_partial(payout_output.clone());
+    let unspent_txout = protocol::UnspentTxOut::from_partial(payout_output.clone());
 
-    let mut tx = builder::transaction::TxHandlerBuilder::new(TransactionType::Payout)
-        .with_version(NON_STANDARD_V3)
+    let mut tx = protocol::TxHandlerBuilder::new(TransactionType::Payout)
+        .with_version(V3)
         .add_input(
-            NormalSignatureKind::NotStored,
+            PayoutInput::WithdrawalUtxo,
             txin,
-            SpendPath::KeySpend,
-            builder::transaction::DEFAULT_SEQUENCE,
+            protocol::DEFAULT_SEQUENCE,
+            crate::protocol::spec::SpendSpec::key_spend(
+                bitcoin::TapSighashType::SinglePlusAnyoneCanPay,
+            ),
         )
-        .add_output(unspent_txout.clone())
+        .add_output(PayoutOutput::User, unspent_txout.clone())
         .finalize();
 
-    tx.set_p2tr_key_spend_witness(&sig, 0)?;
+    tx.fill_witness_entry(PayoutInput::WithdrawalUtxo.witness_input(WitnessInput::KeySpend(sig)))?;
 
-    let payout_transaction = tx.get_cached_tx();
+    let payout_transaction = tx.transaction();
 
     let payout_tx_params = get_transaction_details_for_citrea(payout_transaction)?;
 
@@ -274,17 +225,20 @@ pub async fn get_citrea_safe_withdraw_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extended_bitcoin_rpc::ExtendedBitcoinRpc;
     use bitcoincore_rpc::RpcApi;
+    use clementine_extended_rpc::ExtendedBitcoinRpc;
     use std::str::FromStr;
 
     #[ignore = "Manual testing utility"]
     #[tokio::test]
     async fn test_get_citrea_deposit_params() {
         let rpc = ExtendedBitcoinRpc::connect(
-            "http://127.0.0.1:38332".to_string(),
-            "bitcoin".to_string().into(),
-            "bitcoin".to_string().into(),
+            &clementine_config::BitcoinRpcConfig {
+                url: "http://127.0.0.1:38332".to_string(),
+                user: "bitcoin".to_string().into(),
+                password: "bitcoin".to_string().into(),
+            },
+            clementine_config::FinalityDepth::MIN,
             None,
         )
         .await

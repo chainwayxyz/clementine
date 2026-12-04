@@ -1,4 +1,4 @@
-pub mod bridge_circuit;
 pub mod common;
 pub mod header_chain;
-pub mod work_only;
+pub mod operator_kickoff_challenge;
+pub mod watchtower_kickoff_claim;

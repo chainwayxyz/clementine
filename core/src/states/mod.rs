@@ -1,708 +1,1085 @@
 //! State manager module
 //!
-//! This module contains the state manager, which is responsible for holding the state machines
-//! of the system representing the current operator state for each operator, and kickoff state for each kickoff
-//! (Each operator and kickoff process has its own state machine).
-//!
-//! The main responsibility of the state manager is to process each finalized block in Bitcoin and update the state machines.
-//! The blocks are scanned for relevant Clementine tx's and internal state of the state machines is updated. This relevant data
-//! is passed on verifiers/operators when its time to send bridge transactions (like operator asserts, watchtower challenges, etc).
-//!
-//! Operator state machine: Stores where in the collateral chain the operator is. (Which round or ready to reimburse tx)
-//!     Additionally during rounds it stores which kickoff utxos of the round are spent.
-//! Kickoff state machine:
-//!     - Stores if the kickoff was challenged.
-//!     - Stores/tracks watchtower challenges, latest blockhash commit by operator, operator asserts, any relevant information needed
-//!           for proving and disproving the kickoff.
-//!
-//! For state machines we use the [statig](https://github.com/mdeloof/statig) crate.
-//!
+//! The state manager holds the state machines that track operator collateral, operator kickoffs,
+//! and garbled challenges. It asks Bitcoin Core which watched outpoints have been spent, rather than reading
+//! full blocks, and applies the resulting events to each machine.
 
-pub use crate::builder::block_cache;
 use crate::config::BridgeConfig;
 use crate::database::{Database, DatabaseTransaction};
-use crate::errors::BridgeError;
-use crate::extended_bitcoin_rpc::ExtendedBitcoinRpc;
-use crate::states::block_cache::BlockCache;
-use eyre::{Context, OptionExt};
-use futures::future::{join, join_all};
-use kickoff::KickoffEvent;
-use matcher::BlockMatcher;
-use pgmq::PGMQueueExt;
-use round::RoundEvent;
-use statig::awaitable::{InitializedStateMachine, UninitializedStateMachine};
-use statig::prelude::*;
-use std::cmp::max;
-use std::future::Future;
-use std::sync::Arc;
-use thiserror::Error;
-use tokio::sync::Mutex;
-
+use crate::states::chain::SpendCache;
+use crate::states::context::StateContext;
+use crate::task::errors::RecentTaskErrors;
+use crate::task::TaskVariant;
+use bitcoin::{OutPoint, XOnlyPublicKey};
+use clementine_errors::BridgeError;
+use clementine_extended_rpc::ExtendedBitcoinRpc;
+pub mod any_machine;
+mod chain;
 pub mod context;
+pub mod db;
+pub mod duty;
+pub mod duty_runner;
 mod event;
-pub mod kickoff;
+pub mod garbled_challenge;
+pub mod kickoff_watcher;
+pub(crate) mod machine;
 mod matcher;
 pub mod round;
 pub mod task;
 
-pub use context::{Duty, Owner};
-pub use event::SystemEvent;
+pub use clementine_errors::StateMachineError;
+pub use duty::{Duty, DutyHandler, DutyTx};
 
-#[derive(Debug, Error)]
-pub enum StateMachineError {
-    #[error("State machine received event that it doesn't know how to handle: {0}")]
-    UnhandledEvent(String),
+use crate::states::any_machine::AnyMachine;
+use crate::states::machine::{StateMachine, StateMachineCore};
 
-    #[error(transparent)]
-    Other(#[from] eyre::Report),
-}
-pub(crate) enum ContextProcessResult<
-    T: Owner,
-    M: IntoStateMachine,
-    Fut: Future<Output = (InitializedStateMachine<M>, context::StateContext<T>)> + Send,
-> {
-    Unchanged(InitializedStateMachine<M>),
-    Processing(Fut),
-}
-
-/// Utility trait to make processing generic
-pub(crate) trait ContextProcessor<T: Owner, M: IntoStateMachine> {
-    /// Processes the machine with the given state context (which contains the block cache)
-    /// If the machine is unchanged, it is returned as is. Otherwise, the machine is processed
-    /// and the result is returned as a future that processes the new events.
-    fn process_with_ctx(
-        self,
-        block: &context::StateContext<T>,
-    ) -> ContextProcessResult<
-        T,
-        M,
-        impl Future<Output = (InitializedStateMachine<M>, context::StateContext<T>)> + Send,
-    >;
-}
-
-/// Generic implementation for all state machines
-impl<T, M> ContextProcessor<T, M> for InitializedStateMachine<M>
-where
-    T: Owner,
-    for<'evt, 'ctx> M: IntoStateMachine<Event<'evt> = M::StateEvent, Context<'ctx> = context::StateContext<T>>
-        + Send
-        + BlockMatcher
-        + Clone,
-    M::State: awaitable::State<M> + 'static + Send,
-    for<'sub> M::Superstate<'sub>: awaitable::Superstate<M> + Send,
-    for<'evt> M::Event<'evt>: Send + Sync,
-{
-    fn process_with_ctx(
-        mut self,
-        block: &context::StateContext<T>,
-    ) -> ContextProcessResult<T, M, impl Future<Output = (Self, context::StateContext<T>)> + Send>
-    {
-        let events = self.match_block(&block.cache);
-        if events.is_empty() {
-            ContextProcessResult::Unchanged(self)
-        } else {
-            let mut ctx = block.clone();
-            ContextProcessResult::Processing(async move {
-                for event in events {
-                    self.handle_with_context(&event, &mut ctx).await;
-                }
-                (self, ctx)
-            })
-        }
-    }
-}
+/// How many events one machine may apply in a single advance before we call it a loop.
+const MAX_EVENTS_PER_ADVANCE: usize = 250_000;
 
 /// State manager stores the state machines.
 /// It is responsible for following:
 ///     - Persisting current state of the state machines to the database.
-///     - Collecting new [`SystemEvent`]s from the message queue and passing them to the state machines,
+///     - Collecting new [`SystemEvent`](crate::events::SystemEvent)s from the message queue and
+///       passing them to the state machines,
 ///           thus updating the state machines.
-#[derive(Debug, Clone)]
-pub struct StateManager<T: Owner> {
+#[derive(Debug)]
+pub struct StateManager {
     pub db: Database,
-    queue: PGMQueueExt,
-    owner: T,
-    round_machines: Vec<InitializedStateMachine<round::RoundStateMachine<T>>>,
-    kickoff_machines: Vec<InitializedStateMachine<kickoff::KickoffStateMachine<T>>>,
+    /// Every machine this entity runs, each with its own position in the chain.
+    machines: Vec<AnyMachine>,
     config: BridgeConfig,
-    next_height_to_process: u32,
-    last_processed_lcp: Option<u32>,
     rpc: ExtendedBitcoinRpc,
-    // Set on the first finalized block event or the load_from_db method
-    last_finalized_block: Option<Arc<BlockCache>>,
+    spends: SpendCache,
+    /// Where a machine that fails to advance is recorded. The other machines still advance.
+    task_errors: RecentTaskErrors,
 }
 
-impl<T: Owner + std::fmt::Debug + 'static> StateManager<T> {
-    /// Returns message queue name for the state manager.
-    pub fn queue_name() -> String {
-        format!("{}_state_mgr_events", T::ENTITY_NAME)
-    }
-
-    pub fn clone_without_machines(&self) -> Self {
-        Self {
-            db: self.db.clone(),
-            queue: self.queue.clone(),
-            owner: self.owner.clone(),
-            round_machines: Vec::new(),
-            kickoff_machines: Vec::new(),
-            config: self.config.clone(),
-            next_height_to_process: self.next_height_to_process,
-            last_processed_lcp: self.last_processed_lcp,
-            rpc: self.rpc.clone(),
-            last_finalized_block: self.last_finalized_block.clone(),
-        }
-    }
-
-    /// Warning: This is costly due to the calculation of the block_cache, use a
-    /// pre-existing `block_cache` with the `new_context_with_block_cache`
-    /// method if possible.
-    pub fn new_context(
-        &self,
-        dbtx: Arc<Mutex<sqlx::Transaction<'static, sqlx::Postgres>>>,
-        block: &bitcoin::Block,
-        block_height: u32,
-    ) -> Result<context::StateContext<T>, BridgeError> {
-        Ok(context::StateContext::new(
-            dbtx,
-            Arc::new(self.owner.clone()),
-            Arc::new(BlockCache::from_block(block.clone(), block_height)),
-            self.config.clone(),
-        ))
-    }
-
-    pub fn new_context_with_block_cache(
-        &self,
-        dbtx: Arc<Mutex<sqlx::Transaction<'static, sqlx::Postgres>>>,
-        block_cache: Arc<BlockCache>,
-    ) -> Result<context::StateContext<T>, BridgeError> {
-        Ok(context::StateContext::new(
-            dbtx,
-            Arc::new(self.owner.clone()),
-            block_cache,
-            self.config.clone(),
-        ))
+impl StateManager {
+    /// Context for an event that did not come from the chain.
+    pub fn new_request_context(&self) -> context::StateContext {
+        context::StateContext::for_request(self.config.clone(), self.rpc.clone())
     }
 
     pub async fn new(
         db: Database,
-        owner: T,
         rpc: ExtendedBitcoinRpc,
         config: BridgeConfig,
+        task_errors: RecentTaskErrors,
     ) -> eyre::Result<Self> {
-        let queue = PGMQueueExt::new_with_pool(db.get_pool()).await;
-
-        // pgmq.create runs CREATE INDEX IF NOT EXISTS even for an existing queue. That takes a
-        // SHARE lock on the queue table, which waits for any open consumer transaction.
-        let queue_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pgmq.meta WHERE queue_name = $1)")
-                .bind(Self::queue_name())
-                .fetch_one(&db.get_pool())
-                .await
-                .wrap_err("Failed to check if the pgmq queue exists")?;
-        if !queue_exists {
-            queue.create(&Self::queue_name()).await.wrap_err_with(|| {
-                format!("Error creating pqmq queue with name {}", Self::queue_name())
-            })?;
-        }
-
         let mut mgr = Self {
-            last_finalized_block: None,
             db,
-            owner,
-            config: config.clone(),
-            round_machines: Vec::new(),
-            kickoff_machines: Vec::new(),
-            queue,
-            next_height_to_process: config.protocol_paramset.start_height,
-            last_processed_lcp: None,
+            config,
+            machines: Vec::new(),
+            spends: SpendCache::new(rpc.clone()),
             rpc,
+            task_errors,
         };
 
         mgr.reload_state_manager_from_db().await?;
         Ok(mgr)
     }
 
-    async fn get_block(
-        &self,
-        dbtx: Option<DatabaseTransaction<'_, '_>>,
-        height: u32,
-    ) -> Result<bitcoin::Block, BridgeError> {
-        match self.db.get_full_block(dbtx, height).await? {
-            Some(block) => Ok(block),
-            None => Ok(self.rpc.get_block_by_height(height.into()).await?),
-        }
-    }
-
-    /// Loads the state manager and its state machines from the database.
-    /// This method should be called when initializing the StateManager.
+    /// Loads every state machine, each at the height it was last written at.
+    ///
+    /// This method should be called when initializing the StateManager, and to drop in-memory
+    /// changes that were never committed.
     ///
     /// # Errors
     /// Returns a `BridgeError` if the database operation fails
     pub async fn reload_state_manager_from_db(&mut self) -> Result<(), BridgeError> {
         let mut dbtx = self.db.begin_transaction().await?;
-        let owner_type = T::ENTITY_NAME;
-        let status = self
-            .db
-            .get_next_height_to_process(Some(&mut dbtx), owner_type)
-            .await?;
 
-        let loaded_last_processed_lcp = self
-            .db
-            .get_last_processed_lcp(Some(&mut dbtx), owner_type)
+        let mut machines = self
+            .load_machines::<round::RoundStateMachine>(&mut dbtx)
             .await?
-            .map(u32::try_from)
-            .transpose()
-            .wrap_err("Last processed LCP doesn't fit into u32")?;
+            .into_iter()
+            .map(AnyMachine::Round)
+            .collect::<Vec<_>>();
+        let round_count = machines.len();
 
-        let loaded_next_height_to_process = match status {
-            Some(block_height) => {
-                u32::try_from(block_height).wrap_err(BridgeError::IntConversionError)?
-            }
-            None => {
-                tracing::info!("No state machines found in the database");
-                self.config.protocol_paramset.start_height
-            }
-        };
+        machines.extend(
+            self.load_machines::<kickoff_watcher::KickoffWatcher>(&mut dbtx)
+                .await?
+                .into_iter()
+                .map(AnyMachine::KickoffWatcher),
+        );
+        let kickoff_watcher_count = machines.len() - round_count;
 
-        tracing::info!(
-            "Loading state machines from block height {}",
-            loaded_next_height_to_process.saturating_sub(1)
+        machines.extend(
+            self.load_machines::<garbled_challenge::GarbledChallengeStateMachine>(&mut dbtx)
+                .await?
+                .into_iter()
+                .map(AnyMachine::GarbledChallenge),
         );
 
-        let last_height = loaded_next_height_to_process.saturating_sub(1);
-        let loaded_last_finalized_block = Arc::new(BlockCache::from_block(
-            match self.db.get_full_block(None, last_height).await? {
-                Some(block) => block,
-                None => self.rpc.get_block_by_height(last_height.into()).await?,
-            },
-            last_height,
-        ));
-
-        // Load kickoff machines
-        let kickoff_machines = self
-            .db
-            .load_kickoff_machines(Some(&mut dbtx), owner_type)
-            .await?;
-
-        // Load round machines
-        let round_machines = self
-            .db
-            .load_round_machines(Some(&mut dbtx), owner_type)
-            .await?;
-
-        let init_dbtx = Arc::new(Mutex::new(dbtx));
-
-        let mut ctx = self
-            .new_context_with_block_cache(init_dbtx.clone(), loaded_last_finalized_block.clone())?;
-        // Statig replays state-entry callbacks when it materializes persisted machines, but the
-        // serialized snapshot already contains their effects.
-        ctx.set_restoring();
-
-        // Process and recreate kickoff machines
-        let mut loaded_kickoff_machines = Vec::with_capacity(kickoff_machines.len());
-        for (state_json, kickoff_id, saved_block_height) in &kickoff_machines {
-            tracing::debug!(
-                "Loaded kickoff machine: state={}, block_height={}",
-                state_json,
-                saved_block_height
-            );
-
-            // Deserialize the machine state from JSON
-            let machine: Result<UninitializedStateMachine<kickoff::KickoffStateMachine<T>>, _> =
-                serde_json::from_str(state_json);
-
-            match machine {
-                Ok(uninitialized) => {
-                    // Initialize the machine with the context
-                    let initialized = uninitialized.init_with_context(&mut ctx).await;
-                    loaded_kickoff_machines.push(initialized);
-                }
-                Err(e) => {
-                    return Err(eyre::eyre!(
-                        "Failed to deserialize kickoff machine with ID {}: {}",
-                        kickoff_id,
-                        e
-                    )
-                    .into());
-                }
-            }
-        }
-
-        // Process and recreate round machines
-        let mut loaded_round_machines = Vec::with_capacity(round_machines.len());
-        for (state_json, operator_xonly_pk, saved_block_height) in &round_machines {
-            tracing::debug!(
-                "Loaded round machine: state={}, block_height={}",
-                state_json,
-                saved_block_height
-            );
-
-            // Deserialize the machine state from JSON
-            let machine: Result<UninitializedStateMachine<round::RoundStateMachine<T>>, _> =
-                serde_json::from_str(state_json);
-
-            match machine {
-                Ok(uninitialized) => {
-                    // Initialize the machine with the context
-                    let initialized = uninitialized.init_with_context(&mut ctx).await;
-                    loaded_round_machines.push(initialized);
-                }
-                Err(e) => {
-                    return Err(eyre::eyre!(
-                        "Failed to deserialize round machine with operator index {:?}: {}",
-                        operator_xonly_pk,
-                        e
-                    )
-                    .into());
-                }
-            }
-        }
-
-        if !ctx.errors.is_empty() {
-            return Err(eyre::eyre!(
-                "Multiple errors occurred during state processing: {:?}",
-                ctx.errors
-            )
-            .into());
-        }
-
-        drop(ctx);
+        dbtx.commit().await?;
 
         tracing::info!(
-            "Loaded {} kickoff machines and {} round machines from the database",
-            loaded_kickoff_machines.len(),
-            loaded_round_machines.len()
+            round_machines = round_count,
+            kickoff_watchers = kickoff_watcher_count,
+            garbled_challenge_machines = machines.len() - round_count - kickoff_watcher_count,
+            lowest_scanned_through = machines.iter().map(AnyMachine::scanned_through).min(),
+            "Loaded state machines from the database"
         );
 
-        Arc::into_inner(init_dbtx)
-            .ok_or_eyre("Expected single reference to DB tx when committing")?
-            .into_inner()
-            .commit()
-            .await?;
-
-        self.last_processed_lcp = loaded_last_processed_lcp;
-        self.next_height_to_process = loaded_next_height_to_process;
-        self.last_finalized_block = Some(loaded_last_finalized_block);
-        self.kickoff_machines = loaded_kickoff_machines;
-        self.round_machines = loaded_round_machines;
+        self.machines = machines;
 
         Ok(())
     }
-    #[cfg(test)]
-    #[doc(hidden)]
-    pub fn round_machines(&self) -> Vec<InitializedStateMachine<round::RoundStateMachine<T>>> {
-        self.round_machines.clone()
-    }
 
-    #[cfg(test)]
-    #[doc(hidden)]
-    pub fn kickoff_machines(
+    /// Loads every persisted machine of one kind, as it was when it was last written.
+    async fn load_machines<M>(
         &self,
-    ) -> Vec<InitializedStateMachine<kickoff::KickoffStateMachine<T>>> {
-        self.kickoff_machines.clone()
+        dbtx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    ) -> Result<Vec<StateMachine<M>>, BridgeError>
+    where
+        M: StateMachineCore + serde::de::DeserializeOwned,
+    {
+        self.db
+            .load_state_machines(Some(dbtx), M::MACHINE_TYPE)
+            .await?
+            .iter()
+            .map(|record| {
+                tracing::debug!(
+                    machine_type = M::MACHINE_TYPE,
+                    machine_key = %record.machine_key,
+                    scanned_through = %record.scanned_through,
+                    state = %record.state_json,
+                    "Loaded state machine"
+                );
+                StateMachine::from_snapshot(&record.state_json, record.scanned_through).map_err(
+                    |error| {
+                        eyre::eyre!(
+                            "Failed to deserialize {} machine with key {}: {error}",
+                            M::MACHINE_TYPE,
+                            record.machine_key
+                        )
+                        .into()
+                    },
+                )
+            })
+            .collect()
     }
 
-    /// Saves the state machines with dirty flag set to the database.
-    /// Uses the database transaction from the context if any.
-    /// Resets the dirty flag for all machines after successful save.
+    /// Advances every machine through `finalized_height` in one scan.
+    pub async fn advance_machines(&mut self, finalized_height: u32) -> Result<(), BridgeError> {
+        let watched = self.watched_outpoints();
+        self.spends.resolve(finalized_height, &watched).await?;
+
+        let mut finished = Vec::new();
+        for index in 0..self.machines.len() {
+            if self.machines[index].is_idle() {
+                continue;
+            }
+            if let Err(error) = self.advance_machine(index, finalized_height).await {
+                let machine = self.machines[index].describe();
+                tracing::error!(%machine, "State machine failed to advance against the scan: {error:?}");
+                self.task_errors
+                    .record(TaskVariant::StateManager, &format!("{machine}: {error:?}"));
+                continue;
+            }
+            finished.push(index);
+        }
+
+        self.save_cursors(&finished, finalized_height).await?;
+        self.spends
+            .retain_watched(&self.watched_outpoints().into_iter().collect());
+        Ok(())
+    }
+
+    fn watched_outpoints(&self) -> Vec<OutPoint> {
+        let mut outpoints = self
+            .machines
+            .iter()
+            .flat_map(AnyMachine::watched_outpoints)
+            .collect::<Vec<_>>();
+        outpoints.sort();
+        outpoints.dedup();
+        outpoints
+    }
+
+    /// Applies everything this machine has and commits it once.
     ///
-    /// # Errors
-    /// Returns a `BridgeError` if the database operation fails.
-    pub async fn save_state_to_db(
+    /// Applied to a copy and swapped in only when the transaction commits, so a failure anywhere
+    /// leaves both the database and the caller's machine untouched.
+    async fn advance_machine(
         &mut self,
-        context: &mut context::StateContext<T>,
-    ) -> eyre::Result<()> {
-        // Get the owner type from the context
-        let owner_type = T::ENTITY_NAME;
+        index: usize,
+        finalized_height: u32,
+    ) -> Result<(), BridgeError> {
+        let mut advanced = self.machines[index].clone();
+        let mut context = self.new_request_context();
+        let mut applied = 0;
 
-        // Prepare kickoff machines data with direct serialization
-        let kickoff_machines: eyre::Result<Vec<_>> = self
-            .kickoff_machines
-            .iter()
-            // Only serialize machines that are dirty
-            .filter(|machine| machine.dirty)
-            .map(|machine| -> eyre::Result<_> {
-                let state_json = serde_json::to_string(&machine).wrap_err_with(|| {
-                    format!("Failed to serialize kickoff machine: {machine:?}")
-                })?;
-                let kickoff_id =
-                    serde_json::to_string(&machine.kickoff_data).wrap_err_with(|| {
-                        format!("Failed to serialize kickoff id for machine: {machine:?}")
-                    })?;
-                Ok((state_json, (kickoff_id)))
-            })
-            .collect();
+        loop {
+            let watched = advanced.watched_outpoints();
+            self.spends.resolve(finalized_height, &watched).await?;
+            let view = self.spends.view_of(&watched);
 
-        // Prepare round machines data with direct serialization
-        let round_machines: eyre::Result<Vec<_>> = self
-            .round_machines
-            .iter()
-            // Only serialize machines that are dirty
-            .filter(|machine| machine.dirty)
-            .map(|machine| -> eyre::Result<_> {
-                let state_json = serde_json::to_string(machine)
-                    .wrap_err_with(|| format!("Failed to serialize round machine: {machine:?}"))?;
-                let operator_xonly_pk = machine.operator_data.xonly_pk;
+            if !advanced.apply_next_event(&view, &mut context).await? {
+                break;
+            }
+            applied += 1;
+            if applied > MAX_EVENTS_PER_ADVANCE {
+                return Err(eyre::eyre!(
+                    "{} still had events after {MAX_EVENTS_PER_ADVANCE}, so a matcher reinstalls itself",
+                    advanced.describe()
+                )
+                .into());
+            }
+        }
+        if applied == 0 {
+            return Ok(());
+        }
 
-                // Use the machine's dirty flag to determine if it needs updating
-                Ok((state_json, (operator_xonly_pk)))
-            })
-            .collect();
+        advanced.set_scanned_through(finalized_height);
+        let mut dbtx = self.db.begin_transaction().await?;
+        self.save_machine(&advanced, &context, &mut dbtx).await?;
+        dbtx.commit().await?;
 
-        {
-            let mut dbtx = context.shared_dbtx.lock().await;
-            let last_processed_lcp = self
-                .last_processed_lcp
-                .map(i32::try_from)
-                .transpose()
-                .wrap_err("Failed to convert last_processed_lcp to i32")?;
-            let next_height = i32::try_from(context.cache.block_height)
-                .wrap_err("Failed to convert block_height to i32")?
-                + 1;
+        self.machines[index] = advanced;
+        Ok(())
+    }
 
+    /// Writes `scanned_through` for every machine that finished this pass, including ones that
+    /// matched nothing.
+    async fn save_cursors(
+        &mut self,
+        finished: &[usize],
+        finalized_height: u32,
+    ) -> Result<(), BridgeError> {
+        if finished.is_empty() {
+            return Ok(());
+        }
+
+        let mut dbtx = self.db.begin_transaction().await?;
+        for &index in finished {
+            let machine = &self.machines[index];
             self.db
-                .save_state_machines(
+                .advance_state_machine_progress(
                     &mut dbtx,
-                    kickoff_machines?,
-                    round_machines?,
-                    next_height,
-                    owner_type,
-                    last_processed_lcp,
+                    machine.machine_type(),
+                    &machine.machine_key(),
+                    finalized_height,
                 )
                 .await?;
         }
+        dbtx.commit().await?;
 
-        // Reset the dirty flag for all machines after successful save
-        for machine in &mut self.kickoff_machines {
-            if machine.dirty {
-                machine
-                    .handle_with_context(&KickoffEvent::SavedToDb, context)
-                    .await;
-            }
+        for &index in finished {
+            self.machines[index].set_scanned_through(finalized_height);
         }
-
-        for machine in &mut self.round_machines {
-            if machine.dirty {
-                machine
-                    .handle_with_context(&RoundEvent::SavedToDb, context)
-                    .await;
-            }
-        }
-
         Ok(())
     }
 
-    pub fn get_next_height_to_process(&self) -> u32 {
-        self.next_height_to_process
-    }
-
-    /// Updates the machines using the context and returns machines without
-    /// events and futures that process new events for machines that changed.
-    /// Empties the `machines` vector.
-    ///
-    /// # Parameters
-    /// * `machines`: A mutable reference to the vector of state machines to update.
-    /// * `base_context`: A reference to the base state context.
-    ///
-    /// # Returns
-    /// A tuple of the unchanged machines and the futures that process new
-    /// events for machines that generated events.
-    ///
-    /// # Type Parameters
-    /// * `M`: The type of the state machine.
-    /// * `a`: The lifetime of the state context reference (the future captures the context by reference).
-    #[allow(clippy::type_complexity)]
-    fn update_machines<'a, M>(
-        machines: &mut Vec<InitializedStateMachine<M>>,
-        base_context: &'a context::StateContext<T>,
-    ) -> (
-        Vec<InitializedStateMachine<M>>,
-        Vec<
-            impl Future<Output = (InitializedStateMachine<M>, context::StateContext<T>)> + Send + 'a,
-        >,
-    )
-    where
-        M: IntoStateMachine + Send + Sync + 'static,
-        M::State: Send + Sync + 'static,
-        InitializedStateMachine<M>: ContextProcessor<T, M>,
-    {
-        let mut unchanged_machines = Vec::new();
-        let mut processing_futures = Vec::new();
-
-        for machine in std::mem::take(machines).into_iter() {
-            match machine.process_with_ctx(base_context) {
-                ContextProcessResult::Processing(future) => processing_futures.push(future),
-                ContextProcessResult::Unchanged(machine) => unchanged_machines.push(machine),
-            }
-        }
-
-        (unchanged_machines, processing_futures)
-    }
-
-    /// Given some new states and a start height, process the states from the given start height until the next height to process.
-    /// Then append the new states to the current state machines.
-    pub async fn process_and_add_new_states_from_height(
+    /// Adds a machine with no scan progress and writes it in the caller's transaction.
+    async fn add_machine(
         &mut self,
-        dbtx: Arc<Mutex<sqlx::Transaction<'static, sqlx::Postgres>>>,
-        new_round_machines: Vec<InitializedStateMachine<round::RoundStateMachine<T>>>,
-        new_kickoff_machines: Vec<InitializedStateMachine<kickoff::KickoffStateMachine<T>>>,
-        start_height: u32,
-    ) -> Result<(), eyre::Report> {
-        // create a temporary state manager that only includes the new states
-        let mut temporary_manager = self.clone_without_machines();
-        temporary_manager.round_machines = new_round_machines;
-        temporary_manager.kickoff_machines = new_kickoff_machines;
+        machine: AnyMachine,
+        context: &StateContext,
+        dbtx: DatabaseTransaction<'_>,
+    ) -> Result<(), BridgeError> {
+        tracing::info!(
+            machine = %machine.describe(),
+            scanned_through = machine.scanned_through(),
+            "Tracking a new state machine"
+        );
+        self.save_machine(&machine, context, dbtx).await?;
+        self.machines.push(machine);
+        Ok(())
+    }
 
-        for block_height in start_height..temporary_manager.next_height_to_process {
-            let block = temporary_manager
-                .get_block(Some(&mut *dbtx.lock().await), block_height)
+    /// Replaces an existing tracked machine with a fresh snapshot and writes it in the caller's
+    /// transaction.
+    async fn replace_machine(
+        &mut self,
+        machine: AnyMachine,
+        context: &StateContext,
+        dbtx: DatabaseTransaction<'_>,
+    ) -> Result<(), BridgeError> {
+        tracing::info!(
+            machine = %machine.describe(),
+            scanned_through = machine.scanned_through(),
+            "Resetting state machine"
+        );
+        self.save_machine(&machine, context, dbtx).await?;
+        let index = self
+            .machines
+            .iter()
+            .position(|existing| {
+                existing.machine_type() == machine.machine_type()
+                    && existing.machine_key() == machine.machine_key()
+            })
+            .expect("replace_machine called for an existing machine");
+        self.machines[index] = machine;
+        Ok(())
+    }
+
+    /// Writes one machine and the duties it queued into the caller's transaction.
+    async fn save_machine(
+        &self,
+        machine: &AnyMachine,
+        context: &StateContext,
+        dbtx: DatabaseTransaction<'_>,
+    ) -> Result<(), BridgeError> {
+        self.db
+            .save_state_machine(dbtx, &machine.to_record()?)
+            .await?;
+
+        self.db.enqueue_duties(dbtx, context.duties()).await
+    }
+
+    fn find_round_machine(&self, operator_xonly_pk: XOnlyPublicKey) -> Option<usize> {
+        self.machines.iter().position(|machine| {
+            machine
+                .as_round()
+                .is_some_and(|round| round.operator_data.xonly_pk == operator_xonly_pk)
+        })
+    }
+
+    /// Whether a machine of the same kind and key as `machine` is already running.
+    fn tracks(&self, machine: &AnyMachine) -> bool {
+        self.machines.iter().any(|existing| {
+            existing.machine_type() == machine.machine_type()
+                && existing.machine_key() == machine.machine_key()
+        })
+    }
+
+    fn tracks_garbled_challenge(&self, source_outpoint: OutPoint) -> bool {
+        self.machines.iter().any(|machine| {
+            machine
+                .as_garbled_challenge()
+                .is_some_and(|challenge| challenge.matches_key(source_outpoint))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor::{Actor, WinternitzDerivationPath};
+    use crate::config::protocol::REGTEST_PARAMSET;
+    use crate::config::SecurityCouncil;
+    use crate::events::SystemEvent;
+    use crate::garbled_setup::protocol::{GarbledSetupIdentity, GarbledSetupParticipantRole};
+    use crate::garbled_setup::state::GarbledState;
+    use crate::garbled_setup::test_helpers::test_setup_entropy;
+    use crate::protocol::{
+        build_batch, BatchName, ChallengePathBuildContext, ChallengePathBuildData,
+        ChallengePathParticipantData, TxCacheExt,
+    };
+    use crate::test::common::{
+        create_regtest_rpc, create_test_config_with_thread_name, initialize_database,
+    };
+    use bitcoin::consensus::encode;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::SecretKey;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
+    use bitcoincore_rpc::json::CreateRawTransactionInput;
+    use bitcoincore_rpc::RpcApi;
+    use clementine_primitives::UTXO;
+    use std::collections::HashMap;
+
+    fn actor(byte: u8) -> Actor {
+        Actor::new(
+            SecretKey::from_slice(&[byte; 32]).unwrap(),
+            REGTEST_PARAMSET.network,
+        )
+    }
+
+    fn sample_setup_with_source(operator_byte: u8, source_outpoint: OutPoint) -> GarbledState {
+        let operator = actor(operator_byte);
+        let watchtower = actor(99);
+        let security_council = SecurityCouncil::new(vec![actor(5).xonly_pk, actor(6).xonly_pk], 2)
+            .expect("valid security council");
+        let operator_collateral_outpoint = OutPoint {
+            txid: Txid::from_byte_array([operator_byte; 32]),
+            vout: 7,
+        };
+        let source_utxo = UTXO {
+            outpoint: source_outpoint,
+            txout: TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: ScriptBuf::new(),
+            },
+        };
+        let wt_path = WinternitzDerivationPath::for_challenge_path_source(source_utxo.outpoint);
+        let mut challenge_path = ChallengePathBuildData::new(
+            REGTEST_PARAMSET.bridge_version,
+            ChallengePathParticipantData {
+                xonly_pk: operator.xonly_pk,
+            },
+            ChallengePathParticipantData {
+                xonly_pk: watchtower.xonly_pk,
+            },
+            operator_collateral_outpoint,
+            source_utxo,
+            security_council.clone(),
+            watchtower
+                .derive_winternitz_pk(wt_path, &REGTEST_PARAMSET)
+                .unwrap(),
+            Some(watchtower.xonly_pk),
+            vec![[7u8; 20]],
+            Some([9u8; 32]),
+        );
+        challenge_path.source_utxo.txout.script_pubkey =
+            challenge_path.expected_source_txout().script_pubkey;
+        let mut build_context =
+            ChallengePathBuildContext::new(&REGTEST_PARAMSET, challenge_path.clone());
+        let txs = build_batch(
+            &mut build_context,
+            &BatchName::Txs(vec![
+                clementine_primitives::TransactionType::CircuitGenerated,
+                clementine_primitives::TransactionType::PostChallenge,
+                clementine_primitives::TransactionType::Assert,
+                clementine_primitives::TransactionType::AssertTimeout,
+                clementine_primitives::TransactionType::Disprove(0),
+            ]),
+        )
+        .unwrap();
+        let circuit_generated = txs
+            .get_required(clementine_primitives::TransactionType::CircuitGenerated)
+            .unwrap();
+        let identity = GarbledSetupIdentity::new(
+            REGTEST_PARAMSET.bridge_version,
+            operator.xonly_pk,
+            watchtower.xonly_pk,
+            operator_collateral_outpoint,
+            security_council,
+        );
+        GarbledState::from_persisted(
+            identity,
+            challenge_path.source_utxo.clone(),
+            GarbledSetupParticipantRole::Operator,
+            test_setup_entropy(),
+            challenge_path.watchtower_challenge_winternitz_pk,
+            watchtower.xonly_pk,
+            challenge_path.burn_seed.unwrap(),
+            challenge_path.disprove_hashes,
+            None,
+            Some(circuit_generated.transaction().clone()),
+        )
+    }
+
+    async fn insert_generated_setup_pair(db: &Database, state: &GarbledState) {
+        let challenge_path = state.to_challenge_path_build_data();
+        let source = &challenge_path.source_utxo;
+        db.upsert_garbled_setup_source_binding(None, state.identity(), source)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO garbled_setup_states (
+                source_outpoint, local_role, setup_entropy,
+                watchtower_winternitz_public_key, assert_adaptor_key, burn_seed, disprove_hashes,
+                active, completed_circuit_generated_tx
+            )
+            VALUES ($1, 'operator', $2, $3, $4, $5, $6, true, $7)",
+        )
+        .bind(encode::serialize(&source.outpoint))
+        .bind(state.setup_entropy().as_bytes().to_vec())
+        .bind(borsh::to_vec(&challenge_path.watchtower_challenge_winternitz_pk).unwrap())
+        .bind(
+            challenge_path
+                .required_assert_adaptor_key()
+                .unwrap()
+                .serialize()
+                .to_vec(),
+        )
+        .bind(challenge_path.burn_seed.unwrap().to_vec())
+        .bind(borsh::to_vec(&challenge_path.disprove_hashes).unwrap())
+        .bind(bitcoin::consensus::encode::serialize(
+            state
+                .completed_circuit_generated_tx()
+                .expect("test generated setup state must include completed tx"),
+        ))
+        .execute(&db.get_pool())
+        .await
+        .unwrap();
+    }
+
+    /// A dispatched duty is a row in the state manager's own transaction: invisible until that
+    /// transaction commits, and runnable afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dispatched_duty_commits_with_the_state_manager_transaction() {
+        let mut config = create_test_config_with_thread_name().await;
+        initialize_database(&config).await;
+        let _regtest = create_regtest_rpc(&mut config).await;
+        let db = Database::new(&config).await.unwrap();
+        let rpc = ExtendedBitcoinRpc::connect(&config.bitcoin_rpc, config.finality_depth, None)
+            .await
+            .unwrap();
+        let manager = StateManager::new(db.clone(), rpc, config, RecentTaskErrors::default())
+            .await
+            .unwrap();
+        let mut context = manager.new_request_context();
+
+        context.dispatch_duty(Duty::QueueEndRound {
+            round_idx: crate::protocol::ids::RoundIdx(3),
+        });
+        assert_eq!(
+            db.duty_backlog().await.unwrap().pending,
+            0,
+            "a queued duty must not reach the runner before it is written"
+        );
+
+        let mut dbtx = db.begin_transaction().await.unwrap();
+        db.enqueue_duties(&mut dbtx, context.duties())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.duty_backlog().await.unwrap().pending,
+            0,
+            "an uncommitted duty must not be visible to the runner"
+        );
+        dbtx.commit().await.unwrap();
+
+        let queued = db.next_due_duty().await.unwrap().expect("a due duty");
+        assert!(matches!(
+            queued.duty,
+            Duty::QueueEndRound { round_idx } if round_idx == crate::protocol::ids::RoundIdx(3)
+        ));
+    }
+
+    /// Creates a manager and a confirmed source UTXO its challenge machines can be built from.
+    async fn test_manager(
+        config: &mut BridgeConfig,
+    ) -> (Database, ExtendedBitcoinRpc, StateManager) {
+        initialize_database(config).await;
+        let db = Database::new(config).await.unwrap();
+        let rpc = ExtendedBitcoinRpc::connect(&config.bitcoin_rpc, config.finality_depth, None)
+            .await
+            .unwrap();
+        let manager = StateManager::new(
+            db.clone(),
+            rpc.clone(),
+            config.clone(),
+            RecentTaskErrors::default(),
+        )
+        .await
+        .unwrap();
+        (db, rpc, manager)
+    }
+
+    /// Adds a garbled challenge machine for a freshly funded source UTXO.
+    async fn add_challenge_machine(
+        manager: &mut StateManager,
+        db: &Database,
+        rpc: &ExtendedBitcoinRpc,
+        operator_byte: u8,
+    ) -> OutPoint {
+        let source_outpoint = rpc
+            .send_to_address(&actor(operator_byte).address, Amount::from_sat(1_000))
+            .await
+            .unwrap();
+        rpc.mine_blocks(1).await.unwrap();
+        install_challenge_machine(manager, db, source_outpoint, operator_byte).await;
+        source_outpoint
+    }
+
+    async fn install_challenge_machine(
+        manager: &mut StateManager,
+        db: &Database,
+        source_outpoint: OutPoint,
+        operator_byte: u8,
+    ) {
+        let record = sample_setup_with_source(operator_byte, source_outpoint);
+        insert_generated_setup_pair(db, &record).await;
+
+        let mut dbtx = db.begin_transaction().await.unwrap();
+        manager
+            .handle_event(
+                SystemEvent::NewGarbledChallenge { source_outpoint },
+                &mut dbtx,
+            )
+            .await
+            .unwrap();
+        dbtx.commit().await.unwrap();
+    }
+
+    /// Wallet-signed spend of `prevout`. The machine watches the outpoint, not the script.
+    async fn wallet_spend(
+        rpc: &ExtendedBitcoinRpc,
+        prevout: OutPoint,
+        value: Amount,
+    ) -> Transaction {
+        let address = rpc.get_new_wallet_address().await.unwrap();
+        let mut outputs = HashMap::new();
+        outputs.insert(address.to_string(), value);
+        let raw_tx = rpc
+            .create_raw_transaction(
+                &[CreateRawTransactionInput {
+                    txid: prevout.txid,
+                    vout: prevout.vout,
+                    sequence: None,
+                    weight: None,
+                }],
+                &outputs,
+                None,
+                Some(false),
+            )
+            .await
+            .unwrap();
+        let signed = rpc
+            .sign_raw_transaction_with_wallet(&raw_tx, None, None)
+            .await
+            .unwrap();
+        assert!(
+            signed.complete,
+            "wallet failed to sign: {:?}",
+            signed.errors
+        );
+        signed.transaction().unwrap()
+    }
+
+    fn challenge_state(
+        manager: &StateManager,
+        source_outpoint: OutPoint,
+    ) -> garbled_challenge::State {
+        manager
+            .machines
+            .iter()
+            .find(|machine| {
+                machine
+                    .as_garbled_challenge()
+                    .is_some_and(|challenge| challenge.matches_key(source_outpoint))
+            })
+            .expect("machine for this source")
+            .as_garbled_challenge()
+            .expect("a garbled challenge machine")
+            .state()
+            .clone()
+    }
+
+    fn machine_height(manager: &StateManager, source_outpoint: OutPoint) -> u32 {
+        manager
+            .machines
+            .iter()
+            .find(|machine| {
+                machine
+                    .as_garbled_challenge()
+                    .is_some_and(|challenge| challenge.matches_key(source_outpoint))
+            })
+            .expect("machine for this source")
+            .scanned_through()
+    }
+
+    fn machine_mut(manager: &mut StateManager, source_outpoint: OutPoint) -> &mut AnyMachine {
+        manager
+            .machines
+            .iter_mut()
+            .find(|machine| {
+                machine
+                    .as_garbled_challenge()
+                    .is_some_and(|challenge| challenge.matches_key(source_outpoint))
+            })
+            .expect("machine for this source")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_garbled_challenge_event_creates_the_machine_once() {
+        let mut config = create_test_config_with_thread_name().await;
+        let _regtest = create_regtest_rpc(&mut config).await;
+        let (db, rpc, mut manager) = test_manager(&mut config).await;
+
+        let source_outpoint = add_challenge_machine(&mut manager, &db, &rpc, 1).await;
+        assert_eq!(manager.machines.len(), 1);
+
+        let mut dbtx = db.begin_transaction().await.unwrap();
+        manager
+            .handle_event(
+                SystemEvent::NewGarbledChallenge { source_outpoint },
+                &mut dbtx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.machines.len(), 1);
+    }
+
+    /// A machine created far below the tip reaches it in a single `advance_machines` call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lagging_machine_reaches_the_tip_in_one_scan() {
+        let mut config = create_test_config_with_thread_name().await;
+        let _regtest = create_regtest_rpc(&mut config).await;
+        let (db, rpc, mut manager) = test_manager(&mut config).await;
+
+        rpc.mine_blocks(80).await.unwrap();
+        let at_tip = add_challenge_machine(&mut manager, &db, &rpc, 1).await;
+        let lagging = add_challenge_machine(&mut manager, &db, &rpc, 2).await;
+
+        let target = config
+            .finality_depth
+            .latest_finalized_height(rpc.get_current_chain_height().await.unwrap())
+            .expect("regtest is past the finality depth");
+        machine_mut(&mut manager, lagging).set_scanned_through(0);
+
+        manager.advance_machines(target).await.unwrap();
+
+        assert_eq!(machine_height(&manager, at_tip), target);
+        assert_eq!(machine_height(&manager, lagging), target);
+
+        let reloaded = StateManager::new(
+            db.clone(),
+            rpc.clone(),
+            config.clone(),
+            RecentTaskErrors::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(machine_height(&reloaded, at_tip), target);
+        assert_eq!(machine_height(&reloaded, lagging), target);
+    }
+
+    /// A machine that watches nothing is left where it is, including out of the cursor write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_machine_is_left_where_it_is() {
+        let mut config = create_test_config_with_thread_name().await;
+        let _regtest = create_regtest_rpc(&mut config).await;
+        let (db, rpc, mut manager) = test_manager(&mut config).await;
+
+        let source_outpoint = add_challenge_machine(&mut manager, &db, &rpc, 1).await;
+        let target = config
+            .finality_depth
+            .latest_finalized_height(rpc.get_current_chain_height().await.unwrap())
+            .expect("regtest is past the finality depth");
+        manager.advance_machines(target).await.unwrap();
+
+        let machine = machine_mut(&mut manager, source_outpoint);
+        let AnyMachine::GarbledChallenge(challenge) = machine else {
+            unreachable!("a garbled challenge machine was added")
+        };
+        let mut inner = (**challenge).clone();
+        inner.matchers.clear();
+        let stopped_at = challenge.scanned_through();
+        *challenge = StateMachine::from_inner(inner, garbled_challenge::State::ChallengeFinished);
+        challenge.set_scanned_through(stopped_at);
+        assert!(machine_mut(&mut manager, source_outpoint).is_idle());
+
+        rpc.mine_blocks(5).await.unwrap();
+        let later_target = config
+            .finality_depth
+            .latest_finalized_height(rpc.get_current_chain_height().await.unwrap())
+            .unwrap();
+        assert!(later_target > target);
+        manager.advance_machines(later_target).await.unwrap();
+        assert_eq!(machine_height(&manager, source_outpoint), stopped_at);
+    }
+
+    /// One machine's failure does not hold back the others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_machine_does_not_stop_the_pass() {
+        let mut config = create_test_config_with_thread_name().await;
+        let _regtest = create_regtest_rpc(&mut config).await;
+        let (db, rpc, mut manager) = test_manager(&mut config).await;
+
+        let failing = add_challenge_machine(&mut manager, &db, &rpc, 1).await;
+        let succeeding = add_challenge_machine(&mut manager, &db, &rpc, 2).await;
+        let target = config
+            .finality_depth
+            .latest_finalized_height(rpc.get_current_chain_height().await.unwrap())
+            .expect("regtest is past the finality depth");
+
+        let failing_start = machine_height(&manager, failing);
+        let AnyMachine::GarbledChallenge(challenge) = machine_mut(&mut manager, failing) else {
+            unreachable!("a garbled challenge machine was added")
+        };
+        challenge.matchers.insert(
+            super::matcher::Matcher::BlockHeight(0),
+            super::garbled_challenge::GarbledChallengeEvent::FreezeSpent,
+        );
+
+        manager.advance_machines(target).await.unwrap();
+
+        let recorded = manager.task_errors.snapshot();
+        let state_manager_errors = recorded
+            .iter()
+            .find(|errors| errors.task == "StateManager")
+            .expect("a failing machine must be recorded");
+        assert_eq!(state_manager_errors.error_count, 1);
+        assert!(
+            state_manager_errors.errors[0]
+                .error
+                .contains(&machine_mut(&mut manager, failing).describe()),
+            "the recorded error must name the machine that failed"
+        );
+
+        assert_eq!(
+            machine_height(&manager, failing),
+            failing_start,
+            "a machine that failed must stay where it was"
+        );
+        assert_eq!(machine_height(&manager, succeeding), target);
+
+        let reloaded = StateManager::new(
+            db.clone(),
+            rpc.clone(),
+            config.clone(),
+            RecentTaskErrors::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(machine_height(&reloaded, failing), failing_start);
+        assert_eq!(machine_height(&reloaded, succeeding), target);
+    }
+
+    /// A spend of a watched outpoint is invisible until the finalized height reaches it, then
+    /// produces exactly one event.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spend_is_invisible_until_finalized() {
+        let mut config = create_test_config_with_thread_name().await;
+        let _regtest = create_regtest_rpc(&mut config).await;
+        let (db, rpc, mut manager) = test_manager(&mut config).await;
+        let finality_depth = config.finality_depth;
+        assert!(
+            finality_depth.get() > 1,
+            "this test needs a mined-but-unfinalized window"
+        );
+
+        let address = rpc.get_new_wallet_address().await.unwrap();
+        let source_outpoint = rpc
+            .send_to_address(&address, Amount::from_sat(100_000))
+            .await
+            .unwrap();
+        rpc.mine_blocks(1).await.unwrap();
+        install_challenge_machine(&mut manager, &db, source_outpoint, 1).await;
+
+        let waiting = garbled_challenge::State::WaitingForCircuitGenerated;
+        let finalized = finality_depth
+            .latest_finalized_height(rpc.get_current_chain_height().await.unwrap())
+            .expect("regtest is past the finality depth");
+        manager.advance_machines(finalized).await.unwrap();
+        assert_eq!(challenge_state(&manager, source_outpoint), waiting);
+
+        let spend = wallet_spend(&rpc, source_outpoint, Amount::from_sat(90_000)).await;
+        rpc.send_raw_transaction(&spend).await.unwrap();
+        manager.advance_machines(finalized).await.unwrap();
+        assert_eq!(
+            challenge_state(&manager, source_outpoint),
+            waiting,
+            "a mempool spend must produce no event"
+        );
+
+        rpc.mine_blocks(1).await.unwrap();
+        let spend_height = rpc.get_current_chain_height().await.unwrap();
+        let unfinalized = finality_depth
+            .latest_finalized_height(spend_height)
+            .expect("regtest is past the finality depth");
+        assert!(unfinalized < spend_height);
+        manager.advance_machines(unfinalized).await.unwrap();
+        assert_eq!(
+            challenge_state(&manager, source_outpoint),
+            waiting,
+            "a spend shallower than finality_depth must produce no event"
+        );
+
+        rpc.mine_blocks((finality_depth.get() - 1).into())
+            .await
+            .unwrap();
+        let visible = finality_depth
+            .latest_finalized_height(rpc.get_current_chain_height().await.unwrap())
+            .expect("regtest is past the finality depth");
+        assert!(visible >= spend_height);
+        manager.advance_machines(visible).await.unwrap();
+        assert_eq!(
+            challenge_state(&manager, source_outpoint),
+            garbled_challenge::State::ChallengeFinished,
+            "the spend must produce exactly one event once finalized"
+        );
+        assert!(machine_mut(&mut manager, source_outpoint).is_idle());
+
+        manager.advance_machines(visible).await.unwrap();
+        assert_eq!(
+            challenge_state(&manager, source_outpoint),
+            garbled_challenge::State::ChallengeFinished,
+            "a further scan must produce no second event"
+        );
+    }
+
+    /// The finality depth is the node's own, so a node can restart with another one. A shallower
+    /// depth applies a spend sooner and a deeper one later, and events applied under the old depth
+    /// stay applied.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_with_another_finality_depth_scans_at_the_new_depth() {
+        let mut config = create_test_config_with_thread_name().await;
+        let _regtest = create_regtest_rpc(&mut config).await;
+        let (db, rpc, mut manager) = test_manager(&mut config).await;
+        let deep = config.finality_depth;
+        let shallow = clementine_config::FinalityDepth::new(2).unwrap();
+        assert!(deep.get() > shallow.get());
+        let restart_with = |finality_depth| {
+            let config = BridgeConfig {
+                finality_depth,
+                ..config.clone()
+            };
+            StateManager::new(db.clone(), rpc.clone(), config, RecentTaskErrors::default())
+        };
+        let finalized = |depth: clementine_config::FinalityDepth, tip| {
+            depth
+                .latest_finalized_height(tip)
+                .expect("regtest is past the finality depth")
+        };
+
+        // Each source is funded only once the one before it is spent, so the wallet cannot pick
+        // a watched source as the input of the next funding.
+        async fn fund(
+            manager: &mut StateManager,
+            db: &Database,
+            rpc: &ExtendedBitcoinRpc,
+            operator_byte: u8,
+        ) -> OutPoint {
+            let address = rpc.get_new_wallet_address().await.unwrap();
+            let source_outpoint = rpc
+                .send_to_address(&address, Amount::from_sat(100_000))
                 .await
-                .wrap_err_with(|| {
-                    format!(
-                        "Block at height {block_height} not found in process_and_add_new_states_from_height"
-                    )
-                })?;
-
-            let mut context = temporary_manager.new_context(dbtx.clone(), &block, block_height)?;
-            temporary_manager
-                .process_block_parallel(&mut context)
-                .await?;
+                .unwrap();
+            rpc.mine_blocks(1).await.unwrap();
+            install_challenge_machine(manager, db, source_outpoint, operator_byte).await;
+            source_outpoint
         }
+        let first = fund(&mut manager, &db, &rpc, 1).await;
+        let waiting = garbled_challenge::State::WaitingForCircuitGenerated;
+        let finished = garbled_challenge::State::ChallengeFinished;
 
-        // append new states to the current state manager
-        self.round_machines.extend(temporary_manager.round_machines);
-        self.kickoff_machines
-            .extend(temporary_manager.kickoff_machines);
+        let spend = wallet_spend(&rpc, first, Amount::from_sat(90_000)).await;
+        rpc.send_raw_transaction(&spend).await.unwrap();
+        rpc.mine_blocks(u64::from(shallow.get())).await.unwrap();
+        let tip = rpc.get_current_chain_height().await.unwrap();
+        manager
+            .advance_machines(finalized(deep, tip))
+            .await
+            .unwrap();
+        assert_eq!(challenge_state(&manager, first), waiting);
 
-        Ok(())
+        let mut manager = restart_with(shallow).await.unwrap();
+        manager
+            .advance_machines(finalized(shallow, tip))
+            .await
+            .unwrap();
+        assert_eq!(
+            challenge_state(&manager, first),
+            finished,
+            "a shallower depth applies the spend as soon as it is final under that depth"
+        );
+
+        let second = fund(&mut manager, &db, &rpc, 2).await;
+        let spend = wallet_spend(&rpc, second, Amount::from_sat(90_000)).await;
+        rpc.send_raw_transaction(&spend).await.unwrap();
+        rpc.mine_blocks(u64::from(shallow.get())).await.unwrap();
+        let tip = rpc.get_current_chain_height().await.unwrap();
+        let mut manager = restart_with(deep).await.unwrap();
+        manager
+            .advance_machines(finalized(deep, tip))
+            .await
+            .unwrap();
+        assert_eq!(
+            challenge_state(&manager, first),
+            finished,
+            "an event applied under the shallower depth stays applied"
+        );
+        assert_eq!(
+            challenge_state(&manager, second),
+            waiting,
+            "a deeper depth does not apply a spend that is only final under the shallower one"
+        );
+
+        rpc.mine_blocks(u64::from(deep.get() - shallow.get()))
+            .await
+            .unwrap();
+        let tip = rpc.get_current_chain_height().await.unwrap();
+        manager
+            .advance_machines(finalized(deep, tip))
+            .await
+            .unwrap();
+        assert_eq!(challenge_state(&manager, second), finished);
     }
 
-    /// It requires that the block cache is updated before calling this function.
-    /// Moves all state machines forward in parallel.
-    /// The state machines are updated until all of them stabilize in their state (ie.
-    /// the block does not generate any new events)
-    ///
-    /// # Errors
-    /// If the state machines do not stabilize after some iterations, we return an error.
-    pub async fn process_block_parallel(
-        &mut self,
-        context: &mut context::StateContext<T>,
-    ) -> Result<(), eyre::Report> {
-        let block_height = context.cache.block_height;
+    /// Startup dispatches `NewKickoffWatcher { reset: false }`, which leaves an existing watcher's
+    /// scan progress intact. A newly completed setup dispatches `reset: true`, which restarts the
+    /// watcher from round 0 so kickoffs that finalized mid-setup are replayed under the new setup.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_kickoff_watcher_resets_only_when_requested() {
+        let mut config = create_test_config_with_thread_name().await;
+        initialize_database(&config).await;
+        let regtest = create_regtest_rpc(&mut config).await;
+        let rpc = regtest.rpc().clone();
+        let db = Database::new(&config).await.unwrap();
+        let mut manager = StateManager::new(
+            db.clone(),
+            rpc.clone(),
+            config.clone(),
+            RecentTaskErrors::default(),
+        )
+        .await
+        .unwrap();
 
-        // Process all machines, for those unaffected collect them them, otherwise return
-        // a future that processes the new events.
-        let (mut final_kickoff_machines, mut kickoff_futures) =
-            Self::update_machines(&mut self.kickoff_machines, context);
-        let (mut final_round_machines, mut round_futures) =
-            Self::update_machines(&mut self.round_machines, context);
+        let operator_data = crate::protocol::deposit::OperatorData {
+            xonly_pk: Actor::new(
+                SecretKey::from_slice(&[7; 32]).unwrap(),
+                REGTEST_PARAMSET.network,
+            )
+            .xonly_pk,
+            collateral_funding_outpoint: OutPoint::new(bitcoin::Txid::all_zeros(), 0),
+        };
+        let mut dbtx = db.begin_transaction().await.unwrap();
+        manager
+            .handle_event(
+                SystemEvent::NewKickoffWatcher {
+                    operator_data: operator_data.clone(),
+                    reset: false,
+                },
+                &mut dbtx,
+            )
+            .await
+            .unwrap();
+        dbtx.commit().await.unwrap();
 
-        // Here we store number of iterations to detect if the machines do not stabilize after a while
-        // to prevent infinite loops. If a matcher is used, it is deleted, but a bug in implementation
-        // can technically cause infinite loops.
-        let mut iterations = 0;
+        rpc.mine_blocks(u64::from(config.finality_depth.get()))
+            .await
+            .unwrap();
+        let tip = rpc.get_current_chain_height().await.unwrap();
+        let finalized = config
+            .finality_depth
+            .latest_finalized_height(tip)
+            .expect("chain reached finality depth");
+        manager.advance_machines(finalized).await.unwrap();
+        assert_eq!(manager.machines.len(), 1);
+        assert_eq!(manager.machines[0].scanned_through(), finalized);
 
-        // On each iteration, we'll update the changed machines until all machines
-        // stabilize in their state.
-        while !kickoff_futures.is_empty() || !round_futures.is_empty() {
-            // Execute all futures in parallel
-            let (kickoff_results, round_results) =
-                join(join_all(kickoff_futures), join_all(round_futures)).await;
+        // Startup repeat (`reset: false`) keeps the existing scan progress.
+        let mut dbtx = db.begin_transaction().await.unwrap();
+        manager
+            .handle_event(
+                SystemEvent::NewKickoffWatcher {
+                    operator_data: operator_data.clone(),
+                    reset: false,
+                },
+                &mut dbtx,
+            )
+            .await
+            .unwrap();
+        dbtx.commit().await.unwrap();
+        assert_eq!(manager.machines.len(), 1);
+        assert_eq!(manager.machines[0].scanned_through(), finalized);
 
-            // Unzip the results into updated machines and state contexts
-            let (mut changed_kickoff_machines, mut kickoff_contexts): (Vec<_>, Vec<_>) =
-                kickoff_results.into_iter().unzip();
-            let (mut changed_round_machines, mut round_contexts): (Vec<_>, Vec<_>) =
-                round_results.into_iter().unzip();
+        // Completed upgrade/council setup (`reset: true`) resets progress to 0 in memory and DB.
+        let mut dbtx = db.begin_transaction().await.unwrap();
+        manager
+            .handle_event(
+                SystemEvent::NewKickoffWatcher {
+                    operator_data,
+                    reset: true,
+                },
+                &mut dbtx,
+            )
+            .await
+            .unwrap();
+        dbtx.commit().await.unwrap();
+        assert_eq!(manager.machines.len(), 1);
+        assert_eq!(manager.machines[0].scanned_through(), 0);
 
-            // Merge and handle errors
-            let mut all_errors = Vec::new();
-            for ctx in kickoff_contexts.iter_mut().chain(round_contexts.iter_mut()) {
-                all_errors.extend(std::mem::take(&mut ctx.errors));
-            }
-
-            if !all_errors.is_empty() {
-                // Return first error or create a combined error
-                return Err(eyre::eyre!(
-                    "Multiple errors occurred during state processing: {:?}",
-                    all_errors
-                ));
-            }
-
-            // Append the newly generated state machines into the changed machines list
-            for ctx in kickoff_contexts.iter_mut().chain(round_contexts.iter_mut()) {
-                #[cfg(debug_assertions)]
-                for machine in &ctx.new_round_machines {
-                    if !machine.dirty {
-                        panic!(
-                            "Round machine not dirty despite having been newly created: {:?}",
-                            machine.state()
-                        );
-                    }
-                }
-                #[cfg(debug_assertions)]
-                for machine in &ctx.new_kickoff_machines {
-                    if !machine.dirty {
-                        panic!(
-                            "Kickoff machine not dirty despite having been newly created: {:?}",
-                            machine.state()
-                        );
-                    }
-                }
-                changed_round_machines.extend(std::mem::take(&mut ctx.new_round_machines));
-                changed_kickoff_machines.extend(std::mem::take(&mut ctx.new_kickoff_machines));
-            }
-
-            // If the machines do not stabilize after a while, we return an error
-            //
-            // Something like max(2 * num_kickoffs_per_round, number of utxos in a kickoff * 2) is possibly a safe value
-            if iterations > 100000 {
-                return Err(eyre::eyre!(
-                    r#"{}/{} kickoff and {}/{} round state machines did not stabilize after 100000 iterations, debug repr of changed machines:
-                        ---- Kickoff machines ----
-                        {:?}
-                        ---- Round machines ----
-                        {:?}
-                        "#,
-                    changed_kickoff_machines.len(),
-                    final_kickoff_machines.len() + changed_kickoff_machines.len(),
-                    changed_round_machines.len(),
-                    final_round_machines.len() + changed_round_machines.len(),
-                    changed_kickoff_machines
-                        .iter()
-                        .map(|m| m.state())
-                        .collect::<Vec<_>>(),
-                    changed_round_machines
-                        .iter()
-                        .map(|m| m.state())
-                        .collect::<Vec<_>>(),
-                ));
-            }
-
-            // Reprocess changed machines and commit these futures to be handled
-            // in the next round If they're empty, we'll exit the loop.
-            let (finalized_kickoff_machines, new_kickoff_futures) =
-                Self::update_machines(&mut changed_kickoff_machines, context);
-            let (finalized_round_machines, new_round_futures) =
-                Self::update_machines(&mut changed_round_machines, context);
-            final_kickoff_machines.extend(finalized_kickoff_machines);
-            final_round_machines.extend(finalized_round_machines);
-
-            // Update the futures to be processed
-            kickoff_futures = new_kickoff_futures;
-            round_futures = new_round_futures;
-            iterations += 1;
-        }
-
-        drop(kickoff_futures);
-        drop(round_futures);
-
-        // Set back the original machines
-        self.round_machines = final_round_machines;
-        self.kickoff_machines = final_kickoff_machines;
-
-        self.next_height_to_process = max(block_height + 1, self.next_height_to_process);
-
-        Ok(())
+        let reloaded = StateManager::new(db, rpc, config, RecentTaskErrors::default())
+            .await
+            .unwrap();
+        assert_eq!(reloaded.machines.len(), 1);
+        assert_eq!(reloaded.machines[0].scanned_through(), 0);
     }
 }

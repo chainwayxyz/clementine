@@ -5,158 +5,111 @@ on:
     tags:
       - "v*.*.*"
 
+permissions:
+  contents: write
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ (github.ref != 'refs/heads/main') }}
 
 jobs:
-  linux_amd64_binary_extraction:
-    runs-on: ubicloud-standard-30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Install Dependencies
-        run: |
-          sudo apt update && sudo apt -y install curl gcc cpp cmake clang llvm
-          sudo apt -y autoremove && sudo apt clean && sudo rm -rf /var/lib/apt/lists/*
-
-      - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          rustup install 1.97
-          rustup default 1.97
-
-      - uses: ./.github/actions/build-prerequisites
-      - name: Install test prerequisites
-        uses: ./.github/actions/test-prerequisites
-
-      - name: Build Project (No Features)
-        run: |
-          cargo build --release
-
-      - name: Copy No Features Binaries
-        run: |
-          cp target/release/clementine-core target/release/clementine-core-no-automation
-          # Asset name is still clementine-cli-*. Update clementine-deployer before changing this upload name.
-          cp target/release/clementine-node-cli target/release/clementine-cli-no-automation
-
-      - name: Build Project (with automation)
-        run: |
-          cargo build --features automation --release
-
-      - name: Copy Automation Feature Binaries
-        run: |
-          cp target/release/clementine-core target/release/clementine-core-with-automation
-          # Asset name is still clementine-cli-*. Update clementine-deployer before changing this upload name.
-          cp target/release/clementine-node-cli target/release/clementine-cli-with-automation
-
-      - name: Upload clementine no-automation linux-amd64 Binary
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: clementine-core-${{ github.ref_name }}-no-automation-linux-amd64
-          path: target/release/clementine-core-no-automation
-
-      - name: Upload clementine with-automation linux-amd64 Binary
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: clementine-core-${{ github.ref_name }}-with-automation-linux-amd64
-          path: target/release/clementine-core-with-automation
-
-      - name: Upload clementine-cli no-automation linux-amd64 Binary
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: clementine-cli-${{ github.ref_name }}-no-automation-linux-amd64
-          path: target/release/clementine-cli-no-automation
-
-      - name: Upload clementine-cli with-automation linux-amd64 Binary
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: clementine-cli-${{ github.ref_name }}-with-automation-linux-amd64
-          path: target/release/clementine-cli-with-automation
+  build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reproducible_build.yml
 
   release:
-    needs: linux_amd64_binary_extraction
+    needs: build
     runs-on: ubicloud-standard-2
     steps:
-      - name: Download no-automation linux-amd64 Binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Download binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: clementine-core-${{ github.ref_name }}-no-automation-linux-amd64
+          name: clementine-linux-amd64-1
           path: release
 
-      - name: rename no-automation file
+      - name: Rename binaries and write checksums
+        working-directory: release
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          mv release/clementine-core-no-automation release/clementine-core-${{ github.ref_name }}-no-automation-linux-amd64
-
-      - name: Download with-automation linux-amd64 Binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: clementine-core-${{ github.ref_name }}-with-automation-linux-amd64
-          path: release
-
-      - name: rename with-automation file
-        run: |
-          mv release/clementine-core-with-automation release/clementine-core-${{ github.ref_name }}-with-automation-linux-amd64
-
-      - name: Download clementine-cli no-automation linux-amd64 Binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: clementine-cli-${{ github.ref_name }}-no-automation-linux-amd64
-          path: release
-
-      - name: rename clementine-cli no-automation file
-        run: |
-          mv release/clementine-cli-no-automation release/clementine-cli-${{ github.ref_name }}-no-automation-linux-amd64
-
-      - name: Download clementine-cli with-automation linux-amd64 Binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: clementine-cli-${{ github.ref_name }}-with-automation-linux-amd64
-          path: release
-
-      - name: rename clementine-cli with-automation file
-        run: |
-          mv release/clementine-cli-with-automation release/clementine-cli-${{ github.ref_name }}-with-automation-linux-amd64
+          mv clementine-core "clementine-core-${TAG}-linux-amd64"
+          mv clementine-cli "clementine-cli-${TAG}-linux-amd64"
+          sha256sum "clementine-core-${TAG}-linux-amd64" "clementine-cli-${TAG}-linux-amd64" > SHA256SUMS.txt
 
       - name: Release
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: ${{ contains(github.ref, 'tmp') }}
           files: |
-            release/clementine-core-${{ github.ref_name }}-no-automation-linux-amd64
-            release/clementine-core-${{ github.ref_name }}-with-automation-linux-amd64
-            release/clementine-cli-${{ github.ref_name }}-no-automation-linux-amd64
-            release/clementine-cli-${{ github.ref_name }}-with-automation-linux-amd64
+            release/clementine-core-${{ github.ref_name }}-linux-amd64
+            release/clementine-cli-${{ github.ref_name }}-linux-amd64
+            release/SHA256SUMS.txt
+            release/IMAGE_DIGEST.txt
           name: Release ${{ github.ref_name }}
           body: |
             This is the release for version ${{ github.ref_name }}.
 
             It includes:
-            - clementine-core-${{ github.ref_name }}-no-automation-linux-amd64
-            - clementine-core-${{ github.ref_name }}-with-automation-linux-amd64
-            - clementine-cli-${{ github.ref_name }}-no-automation-linux-amd64
-            - clementine-cli-${{ github.ref_name }}-with-automation-linux-amd64
+            - clementine-core-${{ github.ref_name }}-linux-amd64
+            - clementine-cli-${{ github.ref_name }}-linux-amd64
+            - SHA256SUMS.txt
+            - IMAGE_DIGEST.txt, the digest of the clementine:${{ github.ref_name }} Docker image
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+            The binaries and the Docker image are reproducible. See "Reproducible Builds" in docs/usage.md to verify them.
+
+  # Only version tags are pushed, never `latest`: versions are not backward
+  # compatible, so deployments must pin a version tag or digest.
+  docker_release:
+    needs: build
+    runs-on: ubicloud-standard-16
+    permissions:
+      contents: read
+    env:
+      CLEMENTINE_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/clementine:${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clementine-linux-amd64-1
+          path: dist
       - name: Docker Setup Buildx
-        uses: docker/setup-buildx-action@2b51285047da1547ffb1b2203d8be4c0af6b1f20 # v3.2.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Login to Docker Hub
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Build and push
-        uses: docker/build-push-action@2cdde995de11925a030ce8070c3d77a52ffcf1c0 # v5.3.0
+      - name: Build and push tx-sender
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: ./scripts/docker/Dockerfile
+          file: ./crates/clementine-tx-sender/Dockerfile
+          platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/clementine:${{ github.ref_name }}
-      - name: Build and push
-        uses: docker/build-push-action@2cdde995de11925a030ce8070c3d77a52ffcf1c0 # v5.3.0
-        with:
-          context: .
-          file: ./scripts/docker/Dockerfile.automation
-          push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/clementine-automation:${{ github.ref_name }}
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/tx-sender:${{ github.ref_name }}
+      # Package the binaries that the build job verified and the release publishes,
+      # not a new build. The image must have the digest that the build job verified.
+      - name: Build clementine
+        run: |
+          digest=$(scripts/docker/build-image.sh type=docker --tag "$CLEMENTINE_IMAGE")
+          if [ "$digest" != "$(cat dist/IMAGE_DIGEST.txt)" ]; then
+            echo "::error::Image digest $digest differs from the verified $(cat dist/IMAGE_DIGEST.txt)."
+            exit 1
+          fi
+      # LD_BIND_NOW makes a missing library or glibc/libstdc++ symbol fail at startup.
+      - name: Smoke test clementine
+        run: |
+          docker run --rm -e LD_BIND_NOW=1 "$CLEMENTINE_IMAGE" --version
+          docker run --rm -e LD_BIND_NOW=1 --entrypoint /clementine-cli "$CLEMENTINE_IMAGE" --version
+      # Uses the cache from "Build clementine", so it pushes the tested image.
+      - name: Push clementine
+        run: |
+          digest=$(scripts/docker/build-image.sh type=image,push=true --tag "$CLEMENTINE_IMAGE")
+          if [ "$digest" != "$(cat dist/IMAGE_DIGEST.txt)" ]; then
+            echo "::error::Pushed image digest $digest differs from the verified $(cat dist/IMAGE_DIGEST.txt)."
+            exit 1
+          fi

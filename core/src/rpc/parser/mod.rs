@@ -1,162 +1,33 @@
-use super::clementine::{
-    self, DepositParams, FeeType, Outpoint, RawSignedTx, RbfSigningInfoRpc, SchnorrSig,
-    TransactionRequest, WinternitzPubkey,
+use crate::config::SecurityCouncil;
+use crate::proto::{self, DepositParams, FeeType, Outpoint, RawSignedTx, TransactionRequest};
+use crate::proto::{SignedTxWithType, SignedTxsWithType};
+use crate::protocol::deposit::{
+    BaseDepositData, DepositData, DepositInfo, DepositType, ReplacementDepositData,
 };
-use super::error;
-use crate::builder::transaction::sign::TransactionRequestData;
-use crate::builder::transaction::TransactionType;
-use crate::constants::{MAX_BYTES_PER_WINTERNITZ_KEY, MAX_WINTERNITZ_DIGITS_PER_KEY};
-use crate::deposit::{
-    Actors, BaseDepositData, DepositData, DepositInfo, DepositType, ReplacementDepositData,
-    SecurityCouncil,
+use crate::protocol::ids::{
+    KickoffId as ProtocolKickoffId, KickoffSlot, RoundIdx, TransactionType,
 };
-use crate::errors::BridgeError;
-use crate::operator::RoundIndex;
-use crate::rpc::clementine::{SignedTxWithType, SignedTxsWithType};
-use crate::utils::{FeePayingType, RbfSigningInfo};
+use crate::tx_signing::TransactionRequestData;
+use crate::utils::FeePayingType;
 use bitcoin::hashes::{sha256d, FromSliceError, Hash};
-use bitcoin::secp256k1::schnorr::Signature;
-use bitcoin::{OutPoint, TapNodeHash, Transaction, Txid, XOnlyPublicKey};
-use bitvm::signatures::winternitz;
-use eyre::Context;
-use std::fmt::{Debug, Display};
-use std::num::TryFromIntError;
+use bitcoin::{OutPoint, Transaction, Txid, XOnlyPublicKey};
+use std::fmt::Display;
 use tonic::Status;
 
 pub mod operator;
-pub mod verifier;
-
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum ParserError {
-    // RPC errors
-    #[error("RPC function field {0} is required")]
-    RPCRequiredParam(&'static str),
-    #[error("RPC function parameter {0} is malformed")]
-    RPCParamMalformed(String),
-    #[error("RPC function parameter {0} is oversized: {1}")]
-    RPCParamOversized(String, usize),
-}
-
-impl From<ParserError> for tonic::Status {
-    fn from(value: ParserError) -> Self {
-        match value {
-            ParserError::RPCRequiredParam(field) => {
-                Status::invalid_argument(format!("RPC function field {field} is required."))
-            }
-            ParserError::RPCParamMalformed(field) => {
-                Status::invalid_argument(format!("RPC function parameter {field} is malformed."))
-            }
-            ParserError::RPCParamOversized(field, size) => Status::invalid_argument(format!(
-                "RPC function parameter {field} is oversized: {size}",
-            )),
-        }
-    }
-}
-
-#[allow(dead_code)]
-/// Converts an integer type in to another integer type. This is needed because
-/// tonic defaults to wrong integer types for some parameters.
-pub fn convert_int_to_another<SOURCE, TARGET>(
-    field_name: &str,
-    value: SOURCE,
-    try_from: fn(SOURCE) -> Result<TARGET, TryFromIntError>,
-) -> Result<TARGET, Status>
-where
-    SOURCE: Copy + Debug + Display,
-{
-    try_from(value)
-        .map_err(|e| error::invalid_argument(field_name, "Given number is out of bounds")(e))
-}
-
-/// Fetches the next message from a stream which is unwrapped and encapsulated
-/// by a [`Result`].
-///
-/// # Parameters
-///
-/// - stream: [`tonic::Streaming`] typed input stream
-/// - field: Input field ident (struct member) to look in the next message
-///
-/// # Returns
-///
-/// A [`Result`] containing the next message. Will return an [`Err`] variant if
-/// stream has exhausted.
-#[macro_export]
-macro_rules! fetch_next_message_from_stream {
-    ($stream:expr, $field:ident) => {
-        $crate::fetch_next_optional_message_from_stream!($stream, $field).ok_or(
-            $crate::rpc::error::expected_msg_got_none(stringify!($field))(),
-        )
-    };
-}
-
-/// Fetches next message from a stream.
-///
-/// # Parameters
-///
-/// - stream: [`tonic::Streaming`] typed input stream
-/// - field: Input field ident (struct member) to look in the next message
-///
-/// # Returns
-///
-/// An [`Option`] containing the next message. Will return a [`None`] variant if
-/// stream has exhausted.
-#[macro_export]
-macro_rules! fetch_next_optional_message_from_stream {
-    ($stream:expr, $field:ident) => {
-        $stream.message().await?.and_then(|msg| msg.$field)
-    };
-}
-
-impl From<RbfSigningInfo> for RbfSigningInfoRpc {
-    fn from(value: RbfSigningInfo) -> Self {
-        RbfSigningInfoRpc {
-            merkle_root: value
-                .tweak_merkle_root
-                .map_or(vec![], |root| root.to_byte_array().to_vec()),
-            vout: value.vout,
-        }
-    }
-}
-
-impl TryFrom<RbfSigningInfoRpc> for RbfSigningInfo {
-    type Error = BridgeError;
-
-    fn try_from(value: RbfSigningInfoRpc) -> Result<Self, Self::Error> {
-        Ok(RbfSigningInfo {
-            tweak_merkle_root: if value.merkle_root.is_empty() {
-                None
-            } else {
-                Some(
-                    TapNodeHash::from_slice(&value.merkle_root).wrap_err(eyre::eyre!(
-                        "Failed to convert merkle root bytes from rpc to TapNodeHash"
-                    ))?,
-                )
-            },
-            vout: value.vout,
-            #[cfg(test)]
-            annex: None,
-            #[cfg(test)]
-            additional_taproot_output_count: None,
-        })
-    }
-}
 
 impl TryFrom<Outpoint> for OutPoint {
-    type Error = BridgeError;
+    type Error = Status;
 
     fn try_from(value: Outpoint) -> Result<Self, Self::Error> {
-        let hash = match Hash::from_slice(
-            &value
-                .txid
-                .ok_or(eyre::eyre!("Can't convert empty txid"))?
-                .txid,
-        ) {
-            Ok(h) => h,
-            Err(e) => return Err(BridgeError::FromSliceError(e)),
-        };
+        let txid = value
+            .txid
+            .ok_or_else(|| Status::invalid_argument("Outpoint txid is missing"))?
+            .try_into()
+            .map_err(|e| Status::invalid_argument(format!("Invalid outpoint txid: {e}")))?;
 
         Ok(OutPoint {
-            txid: Txid::from_raw_hash(hash),
+            txid,
             vout: value.vout,
         })
     }
@@ -170,48 +41,12 @@ impl From<OutPoint> for Outpoint {
     }
 }
 
-impl TryFrom<WinternitzPubkey> for winternitz::PublicKey {
-    type Error = BridgeError;
-
-    fn try_from(value: WinternitzPubkey) -> Result<Self, Self::Error> {
-        let inner = value.digit_pubkey;
-
-        // Add reasonable size limit per key
-        if inner.len() > MAX_WINTERNITZ_DIGITS_PER_KEY {
-            return Err(BridgeError::Parser(ParserError::RPCParamOversized(
-                "digit_pubkey".to_string(),
-                inner.len(),
-            )));
-        }
-
-        // Add total memory limit check
-        let total_bytes = inner.len() * 20;
-        if total_bytes > MAX_BYTES_PER_WINTERNITZ_KEY {
-            return Err(BridgeError::Parser(ParserError::RPCParamOversized(
-                "digit_pubkey".to_string(),
-                inner.len(),
-            )));
-        }
-
-        inner
-            .into_iter()
-            .enumerate()
-            .map(|(i, inner_vec)| {
-                inner_vec
-                    .try_into()
-                    .map_err(|e: Vec<_>| eyre::eyre!("Incorrect length {:?}, expected 20", e.len()))
-                    .wrap_err_with(|| ParserError::RPCParamMalformed(format!("digit_pubkey.[{i}]")))
-            })
-            .collect::<Result<Vec<[u8; 20]>, eyre::Report>>()
-            .map_err(Into::into)
-    }
-}
-
 impl From<FeePayingType> for FeeType {
     fn from(value: FeePayingType) -> Self {
         match value {
             FeePayingType::CPFP => FeeType::Cpfp,
             FeePayingType::RBF => FeeType::Rbf,
+            FeePayingType::RbfWtxidGrind => FeeType::RbfWtxidGrind,
             FeePayingType::NoFunding => FeeType::NoFunding,
         }
     }
@@ -225,44 +60,25 @@ impl TryFrom<FeeType> for FeePayingType {
             FeeType::Cpfp => Ok(FeePayingType::CPFP),
             FeeType::Rbf => Ok(FeePayingType::RBF),
             FeeType::NoFunding => Ok(FeePayingType::NoFunding),
+            FeeType::RbfWtxidGrind => Ok(FeePayingType::RbfWtxidGrind),
             _ => Err(Status::invalid_argument("Invalid FeeType variant")),
         }
     }
 }
 
-impl TryFrom<SchnorrSig> for Signature {
-    type Error = BridgeError;
-
-    fn try_from(value: SchnorrSig) -> Result<Self, Self::Error> {
-        Signature::from_slice(&value.schnorr_sig)
-            .wrap_err("Failed to parse schnorr signature")
-            .wrap_err_with(|| ParserError::RPCParamMalformed("schnorr_sig".to_string()))
-            .map_err(Into::into)
-    }
-}
-impl From<winternitz::PublicKey> for WinternitzPubkey {
-    fn from(value: winternitz::PublicKey) -> Self {
-        {
-            let digit_pubkey = value.into_iter().map(|inner| inner.to_vec()).collect();
-
-            WinternitzPubkey { digit_pubkey }
-        }
-    }
-}
-
-impl From<DepositInfo> for clementine::Deposit {
+impl From<DepositInfo> for proto::Deposit {
     fn from(value: DepositInfo) -> Self {
-        clementine::Deposit {
+        proto::Deposit {
             deposit_outpoint: Some(value.deposit_outpoint.into()),
             deposit_data: Some(value.deposit_type.into()),
         }
     }
 }
 
-impl TryFrom<clementine::Deposit> for DepositInfo {
+impl TryFrom<proto::Deposit> for DepositInfo {
     type Error = Status;
 
-    fn try_from(value: clementine::Deposit) -> Result<Self, Self::Error> {
+    fn try_from(value: proto::Deposit) -> Result<Self, Self::Error> {
         let deposit_outpoint: OutPoint = value
             .deposit_outpoint
             .ok_or_else(|| Status::invalid_argument("No deposit outpoint received"))?
@@ -282,14 +98,15 @@ impl TryFrom<clementine::Deposit> for DepositInfo {
 
 impl From<DepositData> for DepositParams {
     fn from(value: DepositData) -> Self {
-        let actors: clementine::Actors = value.actors.into();
-        let security_council: clementine::SecurityCouncil = value.security_council.into();
-        let deposit: clementine::Deposit = value.deposit.into();
+        let signers: proto::XOnlyPublicKeys = value.get_signer_xonly_pks().into();
+        let security_council: proto::SecurityCouncil = value.security_council.into();
+        let deposit: proto::Deposit = value.deposit.into();
 
         DepositParams {
             deposit: Some(deposit),
-            actors: Some(actors),
+            signers: Some(signers),
             security_council: Some(security_council),
+            bridge_version: u32::from(value.bridge_version),
         }
     }
 }
@@ -302,31 +119,28 @@ impl TryFrom<DepositParams> for DepositData {
             .deposit
             .ok_or(Status::invalid_argument("No deposit received"))?
             .try_into()?;
-        let actors: Actors = value
-            .actors
-            .ok_or(Status::invalid_argument("No actors received"))?
+        let signers = value
+            .signers
+            .ok_or(Status::invalid_argument("No signers received"))?
             .try_into()?;
 
         let security_council: SecurityCouncil = value
             .security_council
             .ok_or(Status::invalid_argument("No security council received"))?
             .try_into()?;
-
-        Ok(DepositData {
-            nofn_xonly_pk: None,
-            deposit,
-            actors,
-            security_council,
-        })
+        let bridge_version = u16::try_from(value.bridge_version)
+            .map_err(|_| Status::invalid_argument("bridge version does not fit in u16"))?;
+        DepositData::new(bridge_version, deposit, signers, security_council)
+            .map_err(|err| Status::invalid_argument(format!("invalid deposit data: {err}")))
     }
 }
 
-impl TryFrom<clementine::deposit::DepositData> for DepositType {
+impl TryFrom<proto::deposit::DepositData> for DepositType {
     type Error = Status;
 
-    fn try_from(value: clementine::deposit::DepositData) -> Result<Self, Self::Error> {
+    fn try_from(value: proto::deposit::DepositData) -> Result<Self, Self::Error> {
         match value {
-            clementine::deposit::DepositData::BaseDeposit(data) => {
+            proto::deposit::DepositData::BaseDeposit(data) => {
                 Ok(DepositType::BaseDeposit(BaseDepositData {
                     evm_address: data.evm_address.try_into().map_err(|e| {
                         Status::invalid_argument(format!(
@@ -336,10 +150,14 @@ impl TryFrom<clementine::deposit::DepositData> for DepositType {
                     recovery_taproot_address: data
                         .recovery_taproot_address
                         .parse::<bitcoin::Address<_>>()
-                        .map_err(|e| Status::internal(e.to_string()))?,
+                        .map_err(|e| {
+                            Status::invalid_argument(format!(
+                                "Invalid recovery_taproot_address: {e}"
+                            ))
+                        })?,
                 }))
             }
-            clementine::deposit::DepositData::ReplacementDeposit(data) => {
+            proto::deposit::DepositData::ReplacementDeposit(data) => {
                 Ok(DepositType::ReplacementDeposit(ReplacementDepositData {
                     old_move_txid: data
                         .old_move_txid
@@ -355,11 +173,11 @@ impl TryFrom<clementine::deposit::DepositData> for DepositType {
     }
 }
 
-impl From<DepositType> for clementine::deposit::DepositData {
+impl From<DepositType> for proto::deposit::DepositData {
     fn from(value: DepositType) -> Self {
         match value {
             DepositType::BaseDeposit(data) => {
-                clementine::deposit::DepositData::BaseDeposit(clementine::BaseDeposit {
+                proto::deposit::DepositData::BaseDeposit(proto::BaseDeposit {
                     evm_address: data.evm_address.0.to_vec(),
                     recovery_taproot_address: data
                         .recovery_taproot_address
@@ -368,106 +186,62 @@ impl From<DepositType> for clementine::deposit::DepositData {
                 })
             }
             DepositType::ReplacementDeposit(data) => {
-                clementine::deposit::DepositData::ReplacementDeposit(
-                    clementine::ReplacementDeposit {
-                        old_move_txid: Some(data.old_move_txid.into()),
-                    },
-                )
+                proto::deposit::DepositData::ReplacementDeposit(proto::ReplacementDeposit {
+                    old_move_txid: Some(data.old_move_txid.into()),
+                })
             }
         }
     }
 }
 
-impl TryFrom<clementine::XOnlyPublicKeys> for Vec<XOnlyPublicKey> {
+impl TryFrom<proto::XOnlyPublicKeys> for Vec<XOnlyPublicKey> {
     type Error = Status;
 
-    fn try_from(value: clementine::XOnlyPublicKeys) -> Result<Self, Self::Error> {
-        value
-            .xonly_public_keys
-            .iter()
-            .map(|pk| {
-                XOnlyPublicKey::from_slice(pk).map_err(|e| {
-                    Status::invalid_argument(format!("Failed to parse xonly public key: {e}"))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
+    fn try_from(value: proto::XOnlyPublicKeys) -> Result<Self, Self::Error> {
+        let mut xonly_pks = Vec::with_capacity(value.xonly_pks.len());
+        for pk in &value.xonly_pks {
+            xonly_pks.push(XOnlyPublicKey::from_slice(pk).map_err(|e| {
+                Status::invalid_argument(format!("Failed to parse xonly public key: {e}"))
+            })?);
+        }
+        Ok(xonly_pks)
     }
 }
 
-impl From<Vec<XOnlyPublicKey>> for clementine::XOnlyPublicKeys {
+impl From<Vec<XOnlyPublicKey>> for proto::XOnlyPublicKeys {
     fn from(value: Vec<XOnlyPublicKey>) -> Self {
-        clementine::XOnlyPublicKeys {
-            xonly_public_keys: value.iter().map(|pk| pk.serialize().to_vec()).collect(),
+        proto::XOnlyPublicKeys {
+            xonly_pks: value.iter().map(|pk| pk.serialize().to_vec()).collect(),
         }
     }
 }
 
-impl TryFrom<clementine::Actors> for Actors {
-    type Error = Status;
-
-    fn try_from(value: clementine::Actors) -> Result<Self, Self::Error> {
-        let verifiers = value
-            .verifiers
-            .ok_or(Status::invalid_argument("No verifiers received"))?
-            .try_into()?;
-        let watchtowers = value
-            .watchtowers
-            .ok_or(Status::invalid_argument("No watchtowers received"))?
-            .try_into()?;
-        let operators = value
-            .operators
-            .ok_or(Status::invalid_argument("No operators received"))?
-            .try_into()?;
-
-        Ok(Actors {
-            verifiers,
-            watchtowers,
-            operators,
-        })
-    }
-}
-
-impl From<Actors> for clementine::Actors {
-    fn from(value: Actors) -> Self {
-        clementine::Actors {
-            verifiers: Some(value.verifiers.into()),
-            watchtowers: Some(value.watchtowers.into()),
-            operators: Some(value.operators.into()),
-        }
-    }
-}
-
-impl From<SecurityCouncil> for clementine::SecurityCouncil {
+impl From<SecurityCouncil> for proto::SecurityCouncil {
     fn from(value: SecurityCouncil) -> Self {
-        clementine::SecurityCouncil {
+        proto::SecurityCouncil {
             pks: value
-                .pks
-                .into_iter()
+                .pks()
+                .iter()
                 .map(|pk| pk.serialize().to_vec())
                 .collect(),
-            threshold: value.threshold,
+            threshold: value.threshold(),
         }
     }
 }
 
-impl TryFrom<clementine::SecurityCouncil> for SecurityCouncil {
+impl TryFrom<proto::SecurityCouncil> for SecurityCouncil {
     type Error = Status;
 
-    fn try_from(value: clementine::SecurityCouncil) -> Result<Self, Self::Error> {
-        let pks = value
-            .pks
-            .into_iter()
-            .map(|pk| {
-                XOnlyPublicKey::from_slice(&pk).map_err(|e| {
-                    Status::invalid_argument(format!("Failed to parse xonly public key: {e}"))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+    fn try_from(value: proto::SecurityCouncil) -> Result<Self, Self::Error> {
+        let mut pks = Vec::with_capacity(value.pks.len());
+        for pk in value.pks {
+            pks.push(XOnlyPublicKey::from_slice(&pk).map_err(|e| {
+                Status::invalid_argument(format!("Failed to parse xonly public key: {e}"))
+            })?);
+        }
 
-        Ok(SecurityCouncil {
-            pks,
-            threshold: value.threshold,
-        })
+        SecurityCouncil::new(pks, value.threshold)
+            .map_err(|e| Status::invalid_argument(format!("Invalid security council: {e}")))
     }
 }
 
@@ -488,18 +262,27 @@ impl From<&bitcoin::Transaction> for RawSignedTx {
     }
 }
 
-impl From<Txid> for clementine::Txid {
+impl From<Txid> for proto::Txid {
     fn from(value: Txid) -> Self {
-        clementine::Txid {
+        proto::Txid {
             txid: value.to_byte_array().to_vec(),
         }
     }
 }
-impl TryFrom<clementine::Txid> for Txid {
+impl TryFrom<proto::Txid> for Txid {
     type Error = FromSliceError;
 
-    fn try_from(value: clementine::Txid) -> Result<Self, Self::Error> {
+    fn try_from(value: proto::Txid) -> Result<Self, Self::Error> {
         Ok(Txid::from_raw_hash(sha256d::Hash::from_slice(&value.txid)?))
+    }
+}
+
+impl Display for proto::EntityId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match proto::EntityType::try_from(self.kind) {
+            Ok(kind) => write!(f, "{kind:?}({})", self.id),
+            Err(_) => write!(f, "EntityType {}({})", self.kind, self.id),
+        }
     }
 }
 
@@ -509,7 +292,7 @@ impl TryFrom<TransactionRequest> for TransactionRequestData {
     fn try_from(request: TransactionRequest) -> Result<Self, Self::Error> {
         let deposit_outpoint: OutPoint = request
             .deposit_outpoint
-            .ok_or(Status::invalid_argument("No deposit params received"))?
+            .ok_or(Status::invalid_argument("No deposit outpoint received"))?
             .try_into()?;
 
         let kickoff_id = request
@@ -532,29 +315,47 @@ impl From<TransactionRequestData> for TransactionRequest {
     }
 }
 
-impl TryFrom<clementine::KickoffId> for crate::deposit::KickoffData {
+impl TryFrom<proto::KickoffId> for crate::protocol::deposit::KickoffData {
     type Error = Status;
 
-    fn try_from(value: clementine::KickoffId) -> Result<Self, Self::Error> {
+    fn try_from(value: proto::KickoffId) -> Result<Self, Self::Error> {
         let operator_xonly_pk =
             XOnlyPublicKey::from_slice(&value.operator_xonly_pk).map_err(|e| {
                 Status::invalid_argument(format!("Failed to parse operator_xonly_pk: {e}"))
             })?;
+        let round = RoundIdx::from_u32(value.round_idx)
+            .map_err(|e| Status::invalid_argument(format!("invalid kickoff round_idx: {e}")))?;
+        let slot_index = usize::try_from(value.slot_index)
+            .map_err(|e| Status::invalid_argument(format!("slot_index out of range: {e}")))?;
+        let slot = match proto::KickoffSlotKind::try_from(value.slot_kind) {
+            Ok(proto::KickoffSlotKind::Regular) => KickoffSlot::Regular(slot_index),
+            Ok(proto::KickoffSlotKind::Extended) => KickoffSlot::Extended(slot_index),
+            Ok(proto::KickoffSlotKind::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument(format!(
+                    "invalid or unspecified kickoff slot_kind: {}",
+                    value.slot_kind
+                )));
+            }
+        };
 
-        Ok(crate::deposit::KickoffData {
+        Ok(crate::protocol::deposit::KickoffData::new(
             operator_xonly_pk,
-            round_idx: RoundIndex::from_index(value.round_idx as usize),
-            kickoff_idx: value.kickoff_idx,
-        })
+            ProtocolKickoffId::new(round, slot),
+        ))
     }
 }
 
-impl From<crate::deposit::KickoffData> for clementine::KickoffId {
-    fn from(value: crate::deposit::KickoffData) -> Self {
-        clementine::KickoffId {
+impl From<crate::protocol::deposit::KickoffData> for proto::KickoffId {
+    fn from(value: crate::protocol::deposit::KickoffData) -> Self {
+        let (slot_kind, slot_index) = match value.kickoff_id.slot {
+            KickoffSlot::Regular(index) => (proto::KickoffSlotKind::Regular, index),
+            KickoffSlot::Extended(index) => (proto::KickoffSlotKind::Extended, index),
+        };
+        proto::KickoffId {
             operator_xonly_pk: value.operator_xonly_pk.serialize().to_vec(),
-            round_idx: value.round_idx.to_index() as u32,
-            kickoff_idx: value.kickoff_idx,
+            round_idx: value.kickoff_id.round.0 as u32,
+            slot_index: slot_index as u32,
+            slot_kind: slot_kind as i32,
         }
     }
 }
@@ -565,7 +366,7 @@ impl From<Vec<(TransactionType, Transaction)>> for SignedTxsWithType {
             signed_txs: value
                 .into_iter()
                 .map(|(tx_type, signed_tx)| SignedTxWithType {
-                    transaction_type: Some(tx_type.into()),
+                    transaction_type: tx_type.to_string(),
                     raw_tx: bitcoin::consensus::serialize(&signed_tx),
                 })
                 .collect(),
@@ -573,42 +374,14 @@ impl From<Vec<(TransactionType, Transaction)>> for SignedTxsWithType {
     }
 }
 
-impl TryFrom<SignedTxWithType> for (TransactionType, Transaction) {
-    type Error = Status;
-
-    fn try_from(value: SignedTxWithType) -> Result<Self, Self::Error> {
-        Ok((
-            value
-                .transaction_type
-                .ok_or(Status::invalid_argument("No transaction type received"))?
-                .try_into()
-                .map_err(|e| {
-                    Status::invalid_argument(format!("Failed to parse transaction type: {e}"))
-                })?,
-            bitcoin::consensus::encode::deserialize(&value.raw_tx).map_err(|e| {
-                Status::invalid_argument(format!("Failed to parse raw signed tx: {e}"))
-            })?,
-        ))
-    }
-}
-
-impl TryFrom<clementine::SignedTxsWithType> for Vec<(TransactionType, Transaction)> {
-    type Error = Status;
-
-    fn try_from(value: clementine::SignedTxsWithType) -> Result<Self, Self::Error> {
-        value
-            .signed_txs
-            .into_iter()
-            .map(|signed_tx| signed_tx.try_into())
-            .collect::<Result<Vec<_>, _>>()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::rpc::clementine::{self, Outpoint, WinternitzPubkey};
+    use crate::config::SecurityCouncil;
+    use crate::proto::{self, Outpoint};
+    use crate::protocol::deposit::KickoffData;
+    use crate::protocol::ids::{KickoffId, KickoffSlot, RoundIdx};
+    use bitcoin::secp256k1::SecretKey;
     use bitcoin::{hashes::Hash, OutPoint, Txid};
-    use bitvm::signatures::winternitz;
 
     #[test]
     fn from_bitcoin_outpoint_to_proto_outpoint() {
@@ -622,7 +395,7 @@ mod tests {
         assert_eq!(og_outpoint, bitcoin_outpoint);
 
         let proto_outpoint = Outpoint {
-            txid: Some(clementine::Txid {
+            txid: Some(proto::Txid {
                 txid: vec![0x1F; 32],
             }),
             vout: 0x45,
@@ -634,7 +407,7 @@ mod tests {
     #[test]
     fn from_proto_outpoint_to_bitcoin_outpoint() {
         let og_outpoint = Outpoint {
-            txid: Some(clementine::Txid {
+            txid: Some(proto::Txid {
                 txid: vec![0x1F; 32],
             }),
             vout: 0x45,
@@ -653,21 +426,38 @@ mod tests {
     }
 
     #[test]
-    fn from_proto_winternitz_public_key_to_bitvm() {
-        let og_wpk = vec![[0x45u8; 20]];
+    fn kickoff_id_rpc_round_trip_preserves_zero_based_round() {
+        let operator_xonly_pk = SecretKey::from_slice(&[7; 32])
+            .unwrap()
+            .x_only_public_key(&clementine_primitives::SECP)
+            .0;
+        let kickoff = KickoffData::new(
+            operator_xonly_pk,
+            KickoffId::new(RoundIdx::new(0), KickoffSlot::Extended(7)),
+        );
 
-        let rpc_wpk: WinternitzPubkey = og_wpk.clone().into();
-        let rpc_converted_wpk: winternitz::PublicKey =
-            rpc_wpk.try_into().expect("encoded wpk has to be valid");
-        assert_eq!(og_wpk, rpc_converted_wpk);
+        let rpc: proto::KickoffId = kickoff.into();
+        assert_eq!(rpc.round_idx, 0);
+        assert_eq!(KickoffData::try_from(rpc).unwrap(), kickoff);
     }
 
     #[test]
     fn from_txid_to_proto_txid() {
         let og_txid = Txid::from_raw_hash(Hash::from_slice(&[0x1F; 32]).unwrap());
 
-        let rpc_txid: clementine::Txid = og_txid.into();
+        let rpc_txid: proto::Txid = og_txid.into();
         let rpc_converted_txid: Txid = rpc_txid.try_into().unwrap();
         assert_eq!(og_txid, rpc_converted_txid);
+    }
+
+    #[test]
+    fn proto_security_council_rejects_empty_keys_and_out_of_range_threshold() {
+        let pk = crate::test::common::test_xonly_pk(1).serialize().to_vec();
+        let council = |pks: Vec<Vec<u8>>, threshold| proto::SecurityCouncil { pks, threshold };
+
+        assert!(SecurityCouncil::try_from(council(vec![], 1)).is_err());
+        assert!(SecurityCouncil::try_from(council(vec![pk.clone()], 0)).is_err());
+        assert!(SecurityCouncil::try_from(council(vec![pk.clone()], 2)).is_err());
+        assert!(SecurityCouncil::try_from(council(vec![pk], 1)).is_ok());
     }
 }

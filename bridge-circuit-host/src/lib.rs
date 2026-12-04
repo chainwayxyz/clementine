@@ -1,7 +1,5 @@
-pub mod bitvm_verifier;
-pub mod bridge_circuit_host;
+pub mod dev_groth16;
 pub mod guests;
-pub mod mock_zkvm;
+pub mod operator_kickoff_challenge_host;
 pub mod sp1;
-pub mod structs;
-pub mod utils;
+pub mod watchtower_kickoff_claim_host;

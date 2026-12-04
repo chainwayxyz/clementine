@@ -5,25 +5,20 @@ authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
-rust-version = "1.97.0"
+rust-version = "1.99.0"
 
 [features]
-automation = []
-testing = ["bridge-circuit-host/use-test-vk", "circuits-lib/use-test-vk"]
-integration-tests = ["automation"]
+integration-tests = []
 
 [build-dependencies]
 tonic-prost-build = "0.14.9"
 vergen-git2 = { workspace = true }
 
 [dependencies]
-sp1-bitvm = { path = "../sp1-bitvm" }
 metrics = { workspace = true }
 metrics-derive = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-metrics-util = { workspace = true }
-color-eyre = { workspace = true }
-bitcoin = { workspace = true, features = ["rand", "bitcoinconsensus"] }
+bitcoin = { workspace = true, features = ["serde", "base64", "rand"] }
 bitcoincore-rpc = { workspace = true }
 hex = { workspace = true, features = ["serde"] }
 hex-literal = { workspace = true }
@@ -31,84 +26,81 @@ lazy_static = { workspace = true, features = ["spin_no_std"] }
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-secp256k1 = { workspace = true, features = ["serde", "rand", "std"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tokio = { workspace = true, features = ["full"] }
 jsonrpsee = { workspace = true, features = ["http-client", "macros"] }
 async-trait = { workspace = true }
 futures = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-toml = { workspace = true }
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "macros", "migrate"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "macros", "migrate", "json"] }
 borsh = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 prost = { workspace = true }
 tokio-stream = { workspace = true }
-async-stream = { workspace = true }
-futures-util = { workspace = true }
-futures-core = { workspace = true }
-bitvm = { workspace = true }
+tokio-util = { workspace = true }
+winternitz = { workspace = true, features = ["script"] }
 tempfile = { workspace = true }
 eyre = { workspace = true }
 tokio-retry = { workspace = true }
 http = { workspace = true }
-hyper = { workspace = true }
 tower = { workspace = true }
-hyper-util = { workspace = true }
 alloy = { workspace = true }
 alloy-sol-types = { workspace = true }
 ark-groth16 = { workspace = true, features = ["default"] }
 ark-bn254 = { workspace = true }
 ark-serialize = { workspace = true }
-statig = { workspace = true, features = ["async", "serde"] }
-pgmq = { workspace = true }
-serde_with = { workspace = true }
-citrea-sov-rollup-interface = { workspace = true }
-# sov-rollup-interface's `native` feature pulls alloy-primitives 0.8 without `std`,
-# and alloy-primitives 0.8.26 does not compile without `std`.
-alloy-primitives-v08 = { package = "alloy-primitives", version = "0.8.26", features = ["std"] }
-rand_chacha = { workspace = true }
+ark-ec = { workspace = true }
+ark-secp256k1 = { workspace = true }
+rand = { workspace = true }
+rand010 = { workspace = true }
 log = { workspace = true }
-circuits-lib = { path = "../circuits-lib", features = ["test-utils"] }
+circuits-lib = { path = "../circuits-lib" }
 bridge-circuit-host = { path = "../bridge-circuit-host" }
+clementine-errors = { path = "../crates/clementine-errors" }
+clementine-primitives = { path = "../crates/clementine-primitives" }
+clementine-config = { path = "../crates/clementine-config" }
+clementine-utils = { path = "../crates/clementine-utils" }
+tx-builder = { path = "../crates/tx-builder" }
+clementine-extended-rpc = { path = "../crates/clementine-extended-rpc" }
+clementine-tx-sender = { path = "../crates/clementine-tx-sender" }
+tx-sender-types = { path = "../crates/tx-sender-types", default-features = false, features = ["clementine"] }
 bincode = { workspace = true }
 ark-ff = { workspace = true }
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
-once_cell = { workspace = true }
-bitcoin-script = { workspace = true }
+rustls = { workspace = true, features = ["ring"] }
+tokio-rustls = { workspace = true }
+hyper = { workspace = true, features = ["server", "http2"] }
+hyper-util = { workspace = true }
+rcgen = { workspace = true }
+x509-cert = { workspace = true }
 secrecy = { workspace = true }
-reqwest = { workspace = true }
-x25519-dalek = { workspace = true, features = ["static_secrets"] }
-chacha20poly1305 = { workspace = true, features = ["stream"] }
+x25519-dalek = { workspace = true }
+chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
 semver = { workspace = true }
+vsss = { workspace = true }
 
 # UNCOMMENT TO DEBUG TOKIO TASKS
 
 # console-subscriber = { version = "0.4.1" }
 
 [dev-dependencies]
+bitcoin = { workspace = true, features = ["bitcoinconsensus"] }
+bitcoin-script = { workspace = true }
+winternitz = { workspace = true, features = ["test-utils"] }
+jmt = { workspace = true, features = ["mocks"] }
 serial_test = { workspace = true }
 citrea-e2e = { workspace = true }
-base64 = { workspace = true }
-bridge-circuit-host = { path = "../bridge-circuit-host" }
-ctor = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
-rand = { workspace = true }
-url = { version = "2.5.4" }
-jsonrpc-async = { version = "2.0.2" }
-wiremock = "0.6.5"
+wiremock = { workspace = true }
+bridge-circuit-host = { path = "../bridge-circuit-host", features = ["test-utils"] }
+circuits-lib = { path = "../circuits-lib", features = ["test-utils"] }
+clementine-extended-rpc = { path = "../crates/clementine-extended-rpc", features = ["test-utils"] }
+clementine-utils = { path = "../crates/clementine-utils", features = ["test-utils"] }
 
-[package.metadata.cargo-udeps.ignore]
-normal = ["alloy-primitives-v08"]
-
-# Intended for node operators (aggregator/operator/verifier), not end users.
 [[bin]]
-name = "clementine-node-cli"
+name = "clementine-cli"
 path = "src/bin/cli.rs"
 
 

@@ -4,25 +4,20 @@
 //! in the event of a reorg.
 
 use crate::actor::Actor;
-use crate::bitcoin_syncer::BitcoinSyncer;
-use crate::config::protocol::{ProtocolParamset, REGTEST_PARAMSET};
 use crate::database::Database;
-use crate::deposit::{BaseDepositData, DepositInfo, DepositType};
-use crate::extended_bitcoin_rpc::ExtendedBitcoinRpc;
-use crate::rpc::clementine::{Deposit, Empty, SendMoveTxRequest};
-use crate::task::{IntoTask, TaskExt};
+use crate::proto::Deposit;
+use crate::protocol::deposit::{BaseDepositData, DepositInfo, DepositType};
 use crate::test::common::citrea::MockCitreaClient;
-use crate::test::common::tx_utils::create_bumpable_tx;
+use crate::test::common::tx_utils::{
+    create_bumpable_tx, spawn_tx_sender, wait_for_fee_payer_utxos_to_be_in_mempool,
+};
 use crate::test::common::{
     citrea, create_actors, create_test_config_with_thread_name, get_deposit_address,
-    mark_citrea_e2e_test_started, mine_once_after_in_mempool, run_citrea_e2e_with_retry,
+    mine_once_after_in_mempool, setup_aggregator_with_source_confirmation_retry,
 };
-use crate::tx_sender::TxSender;
+use crate::tx_sender::{TxSender, TxSenderClient};
 use crate::utils::FeePayingType;
-use crate::{rpc, EVMAddress};
-use bitcoin::hashes::Hash;
-use bitcoin::secp256k1::PublicKey;
-use bitcoin::{Amount, Txid};
+use bitcoin::Txid;
 use bitcoincore_rpc::RpcApi;
 use citrea_e2e::bitcoin::DEFAULT_FINALITY_DEPTH;
 use citrea_e2e::config::BitcoinConfig;
@@ -30,9 +25,12 @@ use citrea_e2e::node::NodeKind;
 use citrea_e2e::test_case::TestCaseRunner;
 use citrea_e2e::Result;
 use citrea_e2e::{config::TestCaseConfig, framework::TestFramework, test_case::TestCase};
+use clementine_errors::BridgeError;
+use clementine_extended_rpc::ExtendedBitcoinRpc;
+use clementine_primitives::EVMAddress;
 use std::collections::HashMap;
 use std::time::Duration;
-use tonic::{async_trait, Request};
+use tonic::async_trait;
 
 struct TxSenderReorgBehavior;
 #[async_trait]
@@ -51,55 +49,38 @@ impl TestCase for TxSenderReorgBehavior {
     }
 
     async fn run_test(&mut self, f: &mut TestFramework) -> Result<()> {
-        mark_citrea_e2e_test_started();
+        citrea::ensure_citrea_rpc_servers_bound(f)?;
+        crate::test::common::mark_citrea_e2e_test_started();
         let (da0, da1) = (
             f.bitcoin_nodes.get(0).unwrap(),
             f.bitcoin_nodes.get(1).unwrap(),
         );
 
         let mut config = create_test_config_with_thread_name().await;
-        const PARAMSET: ProtocolParamset = ProtocolParamset {
-            finality_depth: DEFAULT_FINALITY_DEPTH as u32,
-            start_height: 0,
-            ..REGTEST_PARAMSET
-        };
-        config.protocol_paramset = &PARAMSET;
         citrea::update_config_with_citrea_e2e_values(
             &mut config,
             da0,
             f.sequencer.as_ref().expect("Sequencer is present"),
             None,
-        );
-
-        let rpc = ExtendedBitcoinRpc::connect(
-            config.bitcoin_rpc_url.clone(),
-            config.bitcoin_rpc_user.clone(),
-            config.bitcoin_rpc_password.clone(),
-            None,
         )
-        .await
-        .unwrap();
+        .await?;
+
+        let rpc = ExtendedBitcoinRpc::connect(&config.bitcoin_rpc, config.finality_depth, None)
+            .await
+            .unwrap();
 
         let actor = Actor::new(config.secret_key, config.protocol_paramset.network);
         let db = Database::new(&config).await.unwrap();
 
-        let btc_syncer = BitcoinSyncer::new(db.clone(), rpc.clone(), config.protocol_paramset())
+        let tx_sender_rpc = rpc
+            .clone()
+            .with_mempool(&config.mempool, config.protocol_paramset.network)
+            .unwrap();
+        let tx_sender = TxSender::with_rpc(config.tx_sender_config(), tx_sender_rpc)
             .await
-            .unwrap()
-            .into_task()
-            .cancelable_loop();
-        btc_syncer.0.into_bg();
-
-        let tx_sender = TxSender::new(
-            actor.clone(),
-            rpc.clone(),
-            db.clone(),
-            "tx_sender".into(),
-            config.clone(),
-        );
-        let tx_sender_client = tx_sender.client();
-        let tx_sender = tx_sender.into_task().cancelable_loop();
-        tx_sender.0.into_bg();
+            .unwrap();
+        let tx_sender_client: TxSenderClient = tx_sender.client();
+        let _tx_sender_task = spawn_tx_sender(tx_sender).await;
 
         let tx = create_bumpable_tx(
             &rpc,
@@ -117,17 +98,7 @@ impl TestCase for TxSenderReorgBehavior {
 
         let mut dbtx = db.begin_transaction().await.unwrap();
         let id = tx_sender_client
-            .insert_try_to_send(
-                &mut dbtx,
-                None,
-                &tx,
-                FeePayingType::CPFP,
-                None,
-                &[],
-                &[],
-                &[],
-                &[],
-            )
+            .insert_try_to_send(&mut dbtx, None, &tx, FeePayingType::CPFP, None, &[])
             .await
             .unwrap();
         dbtx.commit().await.unwrap();
@@ -146,16 +117,12 @@ impl TestCase for TxSenderReorgBehavior {
             .blockhash
             .is_some());
 
-        let tx_debug = tx_sender_client.debug_tx(id).await.unwrap();
-        tracing::debug!("debug tx: {:?}", tx_debug);
-        let fee_payer = Txid::from_slice(
-            &<std::option::Option<rpc::clementine::Txid> as Clone>::clone(
-                &tx_debug.fee_payer_utxos[0].txid,
-            )
-            .unwrap()
-            .txid,
-        )
-        .unwrap();
+        let fee_payer = tx_sender_client
+            .db
+            .list_fee_payer_tracking_rows(None, id)
+            .await
+            .unwrap()[0]
+            .txid;
         assert!(rpc
             .get_raw_transaction_info(&fee_payer, None)
             .await
@@ -204,19 +171,12 @@ impl TestCase for TxSenderReorgBehavior {
             .blockhash
             .is_none());
 
-        let tx_debug = tx_sender_client.debug_tx(id).await.unwrap();
-        tracing::info!(
-            "debug tx: {:?}",
-            tx_sender_client.debug_tx(id).await.unwrap()
-        );
-        let fee_payer = Txid::from_slice(
-            &<std::option::Option<rpc::clementine::Txid> as Clone>::clone(
-                &tx_debug.fee_payer_utxos[0].txid,
-            )
-            .unwrap()
-            .txid,
-        )
-        .unwrap();
+        let fee_payer = tx_sender_client
+            .db
+            .list_fee_payer_tracking_rows(None, id)
+            .await
+            .unwrap()[0]
+            .txid;
         tracing::info!(
             "fee_payer: {:?}",
             rpc.get_mempool_entry(&fee_payer).await.unwrap()
@@ -244,7 +204,7 @@ impl TestCase for TxSenderReorgBehavior {
             .blockhash
             .is_some());
 
-        // with bitcoin v30, the feepayer + cpfp 1p1c package can both be in the mempool together
+        // With Bitcoin v31, the feepayer + cpfp 1p1c package can both be in the mempool together
         // so they will get mined together in the same block
         assert!(rpc
             .get_raw_transaction_info(&txid, None)
@@ -259,7 +219,10 @@ impl TestCase for TxSenderReorgBehavior {
 
 #[tokio::test]
 async fn reorg_on_cpfp_tx() -> Result<()> {
-    run_citrea_e2e_with_retry(|| TestCaseRunner::new(TxSenderReorgBehavior).run()).await
+    crate::test::common::run_citrea_e2e_with_retry(|| {
+        TestCaseRunner::new(TxSenderReorgBehavior).run()
+    })
+    .await
 }
 
 struct ReorgOnDeposit;
@@ -279,34 +242,25 @@ impl TestCase for ReorgOnDeposit {
     }
 
     async fn run_test(&mut self, f: &mut TestFramework) -> Result<()> {
-        mark_citrea_e2e_test_started();
+        citrea::ensure_citrea_rpc_servers_bound(f)?;
+        crate::test::common::mark_citrea_e2e_test_started();
         let (da0, da1) = (
             f.bitcoin_nodes.get(0).unwrap(),
             f.bitcoin_nodes.get(1).unwrap(),
         );
 
         let mut config = create_test_config_with_thread_name().await;
-        const PARAMSET: ProtocolParamset = ProtocolParamset {
-            finality_depth: DEFAULT_FINALITY_DEPTH as u32,
-            start_height: 0,
-            ..REGTEST_PARAMSET
-        };
-        config.protocol_paramset = &PARAMSET;
         citrea::update_config_with_citrea_e2e_values(
             &mut config,
             da0,
             f.sequencer.as_ref().expect("Sequencer is present"),
             None,
-        );
-
-        let rpc = ExtendedBitcoinRpc::connect(
-            config.bitcoin_rpc_url.clone(),
-            config.bitcoin_rpc_user.clone(),
-            config.bitcoin_rpc_password.clone(),
-            None,
         )
-        .await
-        .unwrap();
+        .await?;
+
+        let rpc = ExtendedBitcoinRpc::connect(&config.bitcoin_rpc, config.finality_depth, None)
+            .await
+            .unwrap();
 
         let actors = create_actors::<MockCitreaClient>(&config).await;
         let mut aggregator = actors.get_aggregator();
@@ -314,16 +268,11 @@ impl TestCase for ReorgOnDeposit {
         let evm_address = EVMAddress([1u8; 20]);
         let actor = Actor::new(config.secret_key, config.protocol_paramset().network);
 
-        let verifiers_public_keys: Vec<PublicKey> = aggregator
-            .setup(Request::new(Empty {}))
-            .await
-            .unwrap()
-            .into_inner()
-            .try_into()
-            .unwrap();
+        let signer_xonly_pks =
+            setup_aggregator_with_source_confirmation_retry(&config, &rpc, &actors).await?;
 
         let (deposit_address, _) =
-            get_deposit_address(&config, evm_address, verifiers_public_keys.clone()).unwrap();
+            get_deposit_address(&config, evm_address, signer_xonly_pks.clone()).unwrap();
         let deposit_outpoint = rpc
             .send_to_address(&deposit_address, config.protocol_paramset().bridge_amount)
             .await
@@ -345,24 +294,13 @@ impl TestCase for ReorgOnDeposit {
         };
         let deposit: Deposit = deposit_info.clone().into();
 
-        let move_tx = aggregator
+        let move_txid: Txid = aggregator
             .new_deposit(deposit)
             .await
             .expect("Failed to make a request")
-            .into_inner();
-
-        let move_txid: Txid = aggregator
-            .send_move_to_vault_tx(SendMoveTxRequest {
-                deposit_outpoint: Some(deposit_outpoint.into()),
-                raw_tx: Some(move_tx),
-            })
-            .await
-            .unwrap()
             .into_inner()
             .try_into()
             .unwrap();
-
-        // let move_txid: Transaction = aggregator.new_deposit(deposit).await?.into_inner();
 
         // Wait till tx_sender can send the fee_payer_tx to the mempool and then mine it
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -389,7 +327,7 @@ impl TestCase for ReorgOnDeposit {
         let block_diff = da0.get_block_count().await? - da1.get_block_count().await?;
 
         assert!(
-            block_diff <= DEFAULT_FINALITY_DEPTH,
+            block_diff < DEFAULT_FINALITY_DEPTH,
             "difference between da0 and da1 is too large: {block_diff}",
         );
 
@@ -426,10 +364,15 @@ impl TestCase for ReorgOnDeposit {
             .is_none());
 
         // First mine once for fee payer tx of move tx + deposit tx to be included in chain
+        let aggregator_db = Database::new(&actors.aggregator.config).await?;
+        wait_for_fee_payer_utxos_to_be_in_mempool(&rpc, aggregator_db.clone(), move_txid)
+            .await
+            .map_err(BridgeError::from)?;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         rpc.mine_blocks(1).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         // now mine again for move tx to be included in chain
-        rpc.mine_blocks(1).await.unwrap();
+        mine_once_after_in_mempool(&rpc, move_txid, Some("Move tx"), None).await?;
 
         // Move tx should be on-chain.
         assert!(rpc
@@ -444,95 +387,8 @@ impl TestCase for ReorgOnDeposit {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn reorg_on_deposit() -> Result<()> {
-    run_citrea_e2e_with_retry(|| TestCaseRunner::new(ReorgOnDeposit).run()).await
-}
-
-struct ReorgChecks;
-#[async_trait]
-impl TestCase for ReorgChecks {
-    fn bitcoin_config() -> BitcoinConfig {
-        crate::test::e2e_bitcoin_config(vec!["-dustrelayfee=0"])
-    }
-
-    fn test_config() -> TestCaseConfig {
-        TestCaseConfig {
-            with_sequencer: false,
-            with_batch_prover: false,
-            n_nodes: HashMap::from([(NodeKind::Bitcoin, 2)]),
-            docker: citrea_e2e::config::TestCaseDockerConfig {
-                bitcoin: true,
-                citrea: false,
-            },
-            ..Default::default()
-        }
-    }
-
-    async fn run_test(&mut self, f: &mut TestFramework) -> Result<()> {
-        mark_citrea_e2e_test_started();
-        let (da0, da1) = (
-            f.bitcoin_nodes.get(0).unwrap(),
-            f.bitcoin_nodes.get(1).unwrap(),
-        );
-
-        let mut config = create_test_config_with_thread_name().await;
-        const PARAMSET: ProtocolParamset = ProtocolParamset {
-            finality_depth: DEFAULT_FINALITY_DEPTH as u32,
-            ..REGTEST_PARAMSET
-        };
-        config.protocol_paramset = &PARAMSET;
-        citrea::update_config_with_bitcoin_e2e_values(&mut config, da0);
-
-        let rpc = ExtendedBitcoinRpc::connect(
-            config.bitcoin_rpc_url.clone(),
-            config.bitcoin_rpc_user.clone(),
-            config.bitcoin_rpc_password.clone(),
-            None,
-        )
+    crate::test::common::run_citrea_e2e_with_retry(|| TestCaseRunner::new(ReorgOnDeposit).run())
         .await
-        .unwrap();
-
-        // Reorg starts here.
-        f.bitcoin_nodes.disconnect_nodes().await?;
-
-        let before_reorg_tip_height = rpc.get_block_count().await?;
-        let before_reorg_tip_hash = rpc.get_block_hash(before_reorg_tip_height).await?;
-
-        let address = Actor::new(config.secret_key, config.protocol_paramset.network).address;
-        let tx = rpc
-            .send_to_address(&address, Amount::from_sat(10000))
-            .await?;
-
-        assert!(!rpc.is_tx_on_chain(&tx.txid).await?);
-        rpc.mine_blocks(1).await?;
-        assert!(rpc.is_tx_on_chain(&tx.txid).await?);
-
-        // Make the second branch longer and perform a reorg.
-        let reorg_depth = 4;
-        da1.generate(reorg_depth).await.unwrap();
-        f.bitcoin_nodes.connect_nodes().await?;
-        f.bitcoin_nodes.wait_for_sync(None).await?;
-
-        // Check that reorg happened.
-        let current_tip_height = rpc.get_block_count().await?;
-        assert_eq!(
-            before_reorg_tip_height + reorg_depth,
-            current_tip_height,
-            "Re-org did not occur"
-        );
-        let current_tip_hash = rpc.get_block_hash(current_tip_height).await?;
-        assert_ne!(
-            before_reorg_tip_hash, current_tip_hash,
-            "Re-org did not occur"
-        );
-
-        assert!(!rpc.is_tx_on_chain(&tx.txid).await?);
-
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn reorg_checks() -> Result<()> {
-    run_citrea_e2e_with_retry(|| TestCaseRunner::new(ReorgChecks).run()).await
 }

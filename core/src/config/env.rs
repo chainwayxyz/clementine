@@ -1,273 +1,70 @@
 //! # Environment Variable Support For [`BridgeConfig`]
 
-use super::BridgeConfig;
-use crate::{
-    config::{
-        default_grpc_limits, default_tx_sender_limits, GrpcLimits, TelemetryConfig, TxSenderLimits,
-    },
-    deposit::SecurityCouncil,
-    errors::BridgeError,
+use super::{
+    ActorRole, ActorSettings, BridgeConfig, SecurityCouncil, DEFAULT_CITREA_MAX_FEE_PER_GAS_WEI,
 };
-use bitcoin::{address::NetworkUnchecked, secp256k1::SecretKey, Amount};
-use eyre::Context;
-use std::{path::PathBuf, str::FromStr, time::Duration};
-
-pub(crate) fn read_string_from_env(env_var: &'static str) -> Result<String, BridgeError> {
-    std::env::var(env_var).map_err(|e| BridgeError::EnvVarNotSet(e, env_var))
-}
-
-pub(crate) fn read_string_from_env_then_parse<T: std::str::FromStr>(
-    env_var: &'static str,
-) -> Result<T, BridgeError>
-where
-    <T as FromStr>::Err: std::fmt::Debug,
-{
-    read_string_from_env(env_var)?
-        .parse::<T>()
-        .map_err(|e| BridgeError::EnvVarMalformed(env_var, format!("{e:?}")))
-}
-
-/// Reads and parses an optional environment variable. Returns `None` if it is not set, and
-/// [`BridgeError::EnvVarMalformed`] if it is set but does not parse.
-pub(crate) fn read_optional_env_then_parse<T: std::str::FromStr>(
-    env_var: &'static str,
-) -> Result<Option<T>, BridgeError>
-where
-    <T as FromStr>::Err: std::fmt::Debug,
-{
-    match read_string_from_env_then_parse(env_var) {
-        Ok(value) => Ok(Some(value)),
-        Err(BridgeError::EnvVarNotSet(std::env::VarError::NotPresent, _)) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-impl GrpcLimits {
-    pub fn from_env() -> Result<Self, BridgeError> {
-        let defaults = default_grpc_limits();
-        Ok(GrpcLimits {
-            max_message_size: read_optional_env_then_parse::<usize>("GRPC_MAX_MESSAGE_SIZE")?
-                .unwrap_or(defaults.max_message_size),
-            timeout_secs: read_optional_env_then_parse::<u64>("GRPC_TIMEOUT_SECS")?
-                .unwrap_or(defaults.timeout_secs),
-            tcp_keepalive_secs: read_optional_env_then_parse::<u64>("GRPC_TCP_KEEPALIVE_SECS")?
-                .unwrap_or(defaults.tcp_keepalive_secs),
-            req_concurrency_limit: read_optional_env_then_parse::<usize>(
-                "GRPC_REQ_CONCURRENCY_LIMIT",
-            )?
-            .unwrap_or(defaults.req_concurrency_limit),
-            ratelimit_req_count: read_optional_env_then_parse::<usize>("GRPC_RATELIMIT_REQ_COUNT")?
-                .unwrap_or(defaults.ratelimit_req_count),
-            ratelimit_req_interval_secs: read_optional_env_then_parse::<u64>(
-                "GRPC_RATELIMIT_REQ_INTERVAL_SECS",
-            )?
-            .unwrap_or(defaults.ratelimit_req_interval_secs),
-        })
-    }
-}
-
-impl TxSenderLimits {
-    pub fn from_env() -> Result<Self, BridgeError> {
-        let defaults = default_tx_sender_limits();
-        Ok(TxSenderLimits {
-            fee_rate_hard_cap: read_optional_env_then_parse::<u64>("TX_SENDER_FEE_RATE_HARD_CAP")?
-                .unwrap_or(defaults.fee_rate_hard_cap),
-            mempool_fee_rate_multiplier: read_optional_env_then_parse::<u64>(
-                "TX_SENDER_MEMPOOL_FEE_RATE_MULTIPLIER",
-            )?
-            .unwrap_or(defaults.mempool_fee_rate_multiplier),
-            mempool_fee_rate_offset_sat_kvb: read_optional_env_then_parse::<u64>(
-                "TX_SENDER_MEMPOOL_FEE_RATE_OFFSET_SAT_KVB",
-            )?
-            .unwrap_or(defaults.mempool_fee_rate_offset_sat_kvb),
-            cpfp_fee_payer_bump_wait_time_seconds: read_optional_env_then_parse::<u64>(
-                "TX_SENDER_CPFP_FEE_PAYER_BUMP_WAIT_TIME_SECONDS",
-            )?
-            .unwrap_or(defaults.cpfp_fee_payer_bump_wait_time_seconds),
-        })
-    }
-}
+use crate::config::{GrpcLimits, TelemetryConfig, TxSenderLimits};
+use bitcoin::secp256k1::SecretKey;
+use bitcoin::XOnlyPublicKey;
+use bridge_circuit_host::sp1::Backend;
+use clementine_config::env::{read_optional, read_required};
+use clementine_config::{BitcoinRpcConfig, MempoolConfig, PostgresConfig};
+use clementine_errors::BridgeError;
+use clementine_primitives::SECP;
+use std::time::Duration;
 
 impl BridgeConfig {
-    pub fn from_env() -> Result<Self, BridgeError> {
-        let verifier_endpoints =
-            std::env::var("VERIFIER_ENDPOINTS")
-                .ok()
-                .map(|verifier_endpoints| {
-                    verifier_endpoints
-                        .split(",")
-                        .collect::<Vec<&str>>()
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<String>>()
-                });
-        let operator_endpoints =
-            std::env::var("OPERATOR_ENDPOINTS")
-                .ok()
-                .map(|operator_endpoints| {
-                    operator_endpoints
-                        .split(",")
-                        .collect::<Vec<&str>>()
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<String>>()
-                });
+    /// Loads the shared settings and the actor-specific settings for `actor`.
+    pub fn from_env(actor: ActorRole) -> Result<Self, BridgeError> {
+        let aggregator_verification_address =
+            read_optional::<alloy::primitives::Address>("AGGREGATOR_VERIFICATION_ADDRESS")?;
 
-        let operator_withdrawal_fee_sats = if let Ok(operator_withdrawal_fee_sats) =
-            std::env::var("OPERATOR_WITHDRAWAL_FEE_SATS")
-        {
-            Some(Amount::from_sat(
-                operator_withdrawal_fee_sats.parse::<u64>().map_err(|e| {
-                    BridgeError::EnvVarMalformed("OPERATOR_WITHDRAWAL_FEE_SATS", e.to_string())
-                })?,
-            ))
-        } else {
-            None
-        };
-
-        let header_chain_proof_path =
-            if let Ok(header_chain_proof_path) = std::env::var("HEADER_CHAIN_PROOF_PATH") {
-                Some(PathBuf::from(header_chain_proof_path))
-            } else {
-                None
-            };
-
-        let operator_reimbursement_address = if let Ok(operator_reimbursement_address) =
-            std::env::var("OPERATOR_REIMBURSEMENT_ADDRESS")
-        {
-            Some(
-                operator_reimbursement_address
-                    .parse::<bitcoin::Address<NetworkUnchecked>>()
-                    .map_err(|e| {
-                        BridgeError::EnvVarMalformed(
-                            "OPERATOR_REIMBURSEMENT_ADDRESS",
-                            e.to_string(),
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
-
-        let operator_collateral_funding_outpoint = if let Ok(operator_collateral_funding_outpoint) =
-            std::env::var("OPERATOR_COLLATERAL_FUNDING_OUTPOINT")
-        {
-            Some(
-                operator_collateral_funding_outpoint
-                    .parse::<bitcoin::OutPoint>()
-                    .map_err(|e| {
-                        BridgeError::EnvVarMalformed(
-                            "OPERATOR_COLLATERAL_FUNDING_OUTPOINT",
-                            e.to_string(),
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
-
-        let aggregator_verification_address = std::env::var("AGGREGATOR_VERIFICATION_ADDRESS")
-            .ok()
-            .map(|addr| {
-                addr.parse::<alloy::primitives::Address>()
-                    .wrap_err("Failed to parse AGGREGATOR_VERIFICATION_ADDRESS")
-            })
-            .transpose()?;
-
-        // TLS certificate and key paths
-        let server_cert_path = read_string_from_env("SERVER_CERT_PATH").map(PathBuf::from)?;
-        let server_key_path = read_string_from_env("SERVER_KEY_PATH").map(PathBuf::from)?;
-        let client_cert_path = read_string_from_env("CLIENT_CERT_PATH").map(PathBuf::from)?;
-        let ca_cert_path = read_string_from_env("CA_CERT_PATH").map(PathBuf::from)?;
-        let client_key_path = read_string_from_env("CLIENT_KEY_PATH").map(PathBuf::from)?;
-        let aggregator_cert_path =
-            read_string_from_env("AGGREGATOR_CERT_PATH").map(PathBuf::from)?;
-        let client_verification =
-            match read_optional_env_then_parse::<String>("CLIENT_VERIFICATION")?.as_deref() {
-                None | Some("false" | "0") => false,
-                Some("true" | "1") => true,
-                Some(value) => {
-                    return Err(BridgeError::EnvVarMalformed(
-                        "CLIENT_VERIFICATION",
-                        format!("expected true, false, 1 or 0, got {value:?}"),
-                    ))
-                }
-            };
-
-        let security_council_string = read_string_from_env("SECURITY_COUNCIL")?;
-
-        let security_council = SecurityCouncil::from_str(&security_council_string)?;
-
+        let security_council = read_required::<SecurityCouncil>("SECURITY_COUNCIL")?;
         let citrea_request_timeout =
-            read_optional_env_then_parse::<u64>("CITREA_REQUEST_TIMEOUT")?.map(Duration::from_secs);
+            read_optional::<u64>("CITREA_REQUEST_TIMEOUT")?.map(Duration::from_secs);
 
-        let deposit_finality_depth = std::env::var("DEPOSIT_FINALITY_DEPTH")
-            .ok()
-            .map(|depth| {
-                depth.parse::<u32>().map_err(|e| {
-                    BridgeError::EnvVarMalformed("DEPOSIT_FINALITY_DEPTH", e.to_string())
-                })
-            })
-            .transpose()?;
+        let secret_key = read_required::<SecretKey>("SECRET_KEY")?;
+        let aggregator_xonly_pk = if actor == ActorRole::Aggregator {
+            secret_key.x_only_public_key(&SECP).0
+        } else {
+            read_required::<XOnlyPublicKey>("AGGREGATOR_XONLY_PK")?
+        };
 
+        let protocol_paramset = super::protocol::paramset_for_env_network()?;
+        let sp1_backend = Backend::from_env(protocol_paramset.network)
+            .map_err(|err| BridgeError::ConfigError(err.to_string()))?;
         let config = BridgeConfig {
-            // Protocol paramset's source is independently defined
-            protocol_paramset: Default::default(),
-            host: read_string_from_env("HOST")?,
-            port: read_string_from_env_then_parse::<u16>("PORT")?,
-            secret_key: read_string_from_env_then_parse::<SecretKey>("SECRET_KEY")?,
-            operator_withdrawal_fee_sats,
-            operator_reimbursement_address,
-            operator_collateral_funding_outpoint,
-            bitcoin_rpc_url: read_string_from_env("BITCOIN_RPC_URL")?,
-            bitcoin_rpc_user: read_string_from_env("BITCOIN_RPC_USER")?.into(),
-            bitcoin_rpc_password: read_string_from_env("BITCOIN_RPC_PASSWORD")?.into(),
-            mempool_api_host: read_string_from_env("MEMPOOL_API_HOST").ok(),
-            mempool_api_endpoint: read_string_from_env("MEMPOOL_API_ENDPOINT").ok(),
-            db_host: read_string_from_env("DB_HOST")?,
-            db_port: read_string_from_env_then_parse::<usize>("DB_PORT")?,
-            db_user: read_string_from_env("DB_USER")?.into(),
-            db_password: read_string_from_env("DB_PASSWORD")?.into(),
-            db_name: read_string_from_env("DB_NAME")?,
-            citrea_rpc_url: read_string_from_env("CITREA_RPC_URL")?,
-            citrea_light_client_prover_url: read_string_from_env("CITREA_LIGHT_CLIENT_PROVER_URL")?,
-            citrea_chain_id: read_string_from_env_then_parse::<u32>("CITREA_CHAIN_ID")?,
+            protocol_paramset,
+            finality_depth: read_required("FINALITY_DEPTH")?,
+            host: read_required("HOST")?,
+            port: read_required::<u16>("PORT")?,
+            secret_key,
+            actor: ActorSettings::from_env(actor)?,
+            bitcoin_rpc: BitcoinRpcConfig::from_env()?,
+            mempool: MempoolConfig::from_env()?,
+            postgres: PostgresConfig::from_env()?,
+            citrea_rpc_url: read_required("CITREA_RPC_URL")?,
+            citrea_light_client_prover_url: read_required("CITREA_LIGHT_CLIENT_PROVER_URL")?,
+            citrea_chain_id: read_required::<u32>("CITREA_CHAIN_ID")?,
             citrea_request_timeout,
-            bridge_contract_address: read_string_from_env("BRIDGE_CONTRACT_ADDRESS")?,
-            header_chain_proof_path,
-            verifier_endpoints,
-            operator_endpoints,
+            citrea_max_fee_per_gas: read_optional("CITREA_MAX_FEE_PER_GAS_WEI")?
+                .unwrap_or(DEFAULT_CITREA_MAX_FEE_PER_GAS_WEI),
             security_council,
             aggregator_verification_address,
-            client_verification,
-            server_cert_path,
-            server_key_path,
-            ca_cert_path,
-            client_cert_path,
-            client_key_path,
-            aggregator_cert_path,
-            emergency_stop_encryption_public_key: read_string_from_env(
-                "EMERGENCY_STOP_ENCRYPTION_PUBLIC_KEY",
-            )
-            .ok()
-            .map(|key| {
-                hex::decode(key)
-                    .expect("valid hex")
-                    .try_into()
-                    .expect("valid key")
-            }),
+            allowlist_keys: read_optional_keys("ALLOWLIST_KEYS")?,
+            aggregator_xonly_pk,
 
-            telemetry: TelemetryConfig::from_env()?,
+            telemetry: if std::env::var_os("TELEMETRY_HOST").is_some() {
+                Some(TelemetryConfig::from_env()?)
+            } else {
+                None
+            },
             grpc: GrpcLimits::from_env()?,
             tx_sender_limits: TxSenderLimits::from_env()?,
-
-            time_to_send_watchtower_challenge: read_string_from_env_then_parse::<u16>(
-                "TIME_TO_SEND_WATCHTOWER_CHALLENGE",
-            )?,
-            deposit_finality_depth,
+            sp1_backend,
 
             #[cfg(test)]
-            test_params: super::TestParams::default(),
+            test_params: super::test::TestParams::default(),
         };
 
         tracing::debug!("BridgeConfig from env: {:?}", config);
@@ -275,47 +72,62 @@ impl BridgeConfig {
     }
 }
 
+/// Reads a comma-separated list of x-only keys, which is empty if the variable is unset.
+pub(super) fn read_optional_keys(name: &'static str) -> Result<Vec<XOnlyPublicKey>, BridgeError> {
+    let Some(keys) = read_optional::<String>(name)? else {
+        return Ok(Vec::new());
+    };
+    keys.split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            key.parse()
+                .map_err(|error| BridgeError::EnvVarMalformed(name, format!("{error:?}")))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use secrecy::ExposeSecret;
 
-    use crate::config::{
-        protocol::{ProtocolParamset, REGTEST_PARAMSET},
-        BridgeConfig,
-    };
+    use crate::config::{BridgeConfig, GrpcLimits};
+    use crate::test::common::test_xonly_pk;
+    use clementine_errors::BridgeError;
 
     #[test]
     #[serial_test::serial]
     fn get_config_from_env_vars() {
-        let default_config = BridgeConfig::default();
+        let default_config = BridgeConfig {
+            allowlist_keys: vec![test_xonly_pk(1), test_xonly_pk(2)],
+            ..BridgeConfig::default_regtest_config()
+        };
 
+        std::env::set_var("NETWORK", "regtest");
+        std::env::set_var("FINALITY_DEPTH", default_config.finality_depth.to_string());
         std::env::set_var("HOST", &default_config.host);
         std::env::set_var("PORT", default_config.port.to_string());
         std::env::set_var(
             "SECRET_KEY",
             default_config.secret_key.display_secret().to_string(),
         );
-        if let Some(ref operator_withdrawal_fee_sats) = default_config.operator_withdrawal_fee_sats
-        {
-            std::env::set_var(
-                "OPERATOR_WITHDRAWAL_FEE_SATS",
-                operator_withdrawal_fee_sats.to_sat().to_string(),
-            );
-        }
-        std::env::set_var("BITCOIN_RPC_URL", &default_config.bitcoin_rpc_url);
+        std::env::set_var("BITCOIN_RPC_URL", &default_config.bitcoin_rpc.url);
         std::env::set_var(
             "BITCOIN_RPC_USER",
-            default_config.bitcoin_rpc_user.expose_secret(),
+            default_config.bitcoin_rpc.user.expose_secret(),
         );
         std::env::set_var(
             "BITCOIN_RPC_PASSWORD",
-            default_config.bitcoin_rpc_password.expose_secret(),
+            default_config.bitcoin_rpc.password.expose_secret(),
         );
-        std::env::set_var("DB_HOST", default_config.db_host.clone());
-        std::env::set_var("DB_PORT", default_config.db_port.to_string());
-        std::env::set_var("DB_USER", default_config.db_user.expose_secret());
-        std::env::set_var("DB_PASSWORD", default_config.db_password.expose_secret());
-        std::env::set_var("DB_NAME", &default_config.db_name);
+        std::env::set_var("DB_HOST", default_config.postgres.host.clone());
+        std::env::set_var("DB_PORT", default_config.postgres.port.to_string());
+        std::env::set_var("DB_USER", default_config.postgres.user.expose_secret());
+        std::env::set_var(
+            "DB_PASSWORD",
+            default_config.postgres.password.expose_secret(),
+        );
+        std::env::set_var("DB_NAME", &default_config.postgres.dbname);
         std::env::set_var("CITREA_RPC_URL", &default_config.citrea_rpc_url);
         std::env::set_var(
             "CITREA_LIGHT_CLIENT_PROVER_URL",
@@ -325,59 +137,25 @@ mod tests {
             "CITREA_CHAIN_ID",
             default_config.citrea_chain_id.to_string(),
         );
+        std::env::remove_var("CITREA_SECRET_KEY");
         std::env::set_var(
-            "BRIDGE_CONTRACT_ADDRESS",
-            &default_config.bridge_contract_address,
+            "AGGREGATOR_XONLY_PK",
+            default_config.aggregator_xonly_pk.to_string(),
         );
+        let allowlist_keys = default_config
+            .allowlist_keys
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
         std::env::set_var(
-            "AGGREGATOR_CERT_PATH",
-            default_config.aggregator_cert_path.clone(),
-        );
-        std::env::set_var("CLIENT_CERT_PATH", default_config.client_cert_path.clone());
-        std::env::set_var("CLIENT_KEY_PATH", default_config.client_key_path.clone());
-        std::env::set_var("SERVER_CERT_PATH", default_config.server_cert_path.clone());
-        std::env::set_var("SERVER_KEY_PATH", default_config.server_key_path.clone());
-        std::env::set_var("CA_CERT_PATH", default_config.ca_cert_path.clone());
-        std::env::set_var(
-            "CLIENT_VERIFICATION",
-            default_config.client_verification.to_string(),
+            "ALLOWLIST_KEYS",
+            format!(" {} ,", allowlist_keys.join(", ")),
         );
 
         std::env::set_var(
             "SECURITY_COUNCIL",
             default_config.security_council.to_string(),
         );
-
-        if let Some(ref header_chain_proof_path) = default_config.header_chain_proof_path {
-            std::env::set_var("HEADER_CHAIN_PROOF_PATH", header_chain_proof_path);
-        }
-        if let Some(ref verifier_endpoints) = default_config.verifier_endpoints {
-            std::env::set_var("VERIFIER_ENDPOINTS", verifier_endpoints.join(","));
-        }
-        if let Some(ref operator_endpoints) = default_config.operator_endpoints {
-            std::env::set_var("OPERATOR_ENDPOINTS", operator_endpoints.join(","));
-        }
-
-        if let Some(ref operator_reimbursement_address) =
-            default_config.operator_reimbursement_address
-        {
-            std::env::set_var(
-                "OPERATOR_REIMBURSEMENT_ADDRESS",
-                operator_reimbursement_address
-                    .to_owned()
-                    .assume_checked()
-                    .to_string(),
-            );
-        }
-
-        if let Some(ref operator_collateral_funding_outpoint) =
-            default_config.operator_collateral_funding_outpoint
-        {
-            std::env::set_var(
-                "OPERATOR_COLLATERAL_FUNDING_OUTPOINT",
-                operator_collateral_funding_outpoint.to_string(),
-            );
-        }
 
         std::env::set_var(
             "TELEMETRY_HOST",
@@ -430,12 +208,12 @@ mod tests {
             default_config.grpc.tcp_keepalive_secs.to_string(),
         );
         std::env::set_var(
-            "GRPC_CONCURRENCY_LIMIT",
+            "GRPC_REQ_CONCURRENCY_LIMIT",
             default_config.grpc.req_concurrency_limit.to_string(),
         );
         std::env::set_var(
-            "GRPC_RATELIMIT_REQ_COUNT",
-            default_config.grpc.ratelimit_req_count.to_string(),
+            "GRPC_RATELIMIT_OTHER_PER_MIN",
+            default_config.grpc.ratelimit_other_per_min.to_string(),
         );
         if let Some(ref aggregator_verification_address) =
             default_config.aggregator_verification_address
@@ -446,165 +224,87 @@ mod tests {
             );
         }
 
-        if let Some(ref emergency_stop_encryption_public_key) =
-            default_config.emergency_stop_encryption_public_key
-        {
-            std::env::set_var(
-                "EMERGENCY_STOP_ENCRYPTION_PUBLIC_KEY",
-                hex::encode(emergency_stop_encryption_public_key),
-            );
-        }
-
-        std::env::set_var(
-            "TIME_TO_SEND_WATCHTOWER_CHALLENGE",
-            default_config.time_to_send_watchtower_challenge.to_string(),
+        assert_eq!(
+            super::BridgeConfig::from_env(crate::config::ActorRole::Signer).unwrap(),
+            BridgeConfig {
+                actor: crate::config::ActorSettings::Signer(Default::default()),
+                ..default_config.clone()
+            }
         );
 
-        std::env::remove_var("DEPOSIT_FINALITY_DEPTH");
-        assert_eq!(super::BridgeConfig::from_env().unwrap(), default_config);
-
-        std::env::set_var("DEPOSIT_FINALITY_DEPTH", "6");
-        let parsed = super::BridgeConfig::from_env().unwrap();
-        assert_eq!(parsed.deposit_finality_depth, Some(6));
-        std::env::remove_var("DEPOSIT_FINALITY_DEPTH");
-
-        std::env::set_var("TX_SENDER_FEE_RATE_HARD_CAP", "50x");
+        std::env::set_var("FINALITY_DEPTH", "0");
         assert!(matches!(
-            super::BridgeConfig::from_env(),
-            Err(crate::errors::BridgeError::EnvVarMalformed(
-                "TX_SENDER_FEE_RATE_HARD_CAP",
-                _
-            ))
+            BridgeConfig::from_env(crate::config::ActorRole::Signer),
+            Err(BridgeError::EnvVarMalformed("FINALITY_DEPTH", _))
         ));
-        std::env::remove_var("TX_SENDER_FEE_RATE_HARD_CAP");
-        assert_eq!(super::BridgeConfig::from_env().unwrap(), default_config);
-
-        std::env::set_var("CLIENT_VERIFICATION", "yes");
-        assert!(matches!(
-            super::BridgeConfig::from_env(),
-            Err(crate::errors::BridgeError::EnvVarMalformed(
-                "CLIENT_VERIFICATION",
-                _
-            ))
-        ));
-        std::env::set_var(
-            "CLIENT_VERIFICATION",
-            default_config.client_verification.to_string(),
+        std::env::set_var("FINALITY_DEPTH", "36");
+        assert_eq!(
+            BridgeConfig::from_env(crate::config::ActorRole::Signer)
+                .unwrap()
+                .finality_depth
+                .get(),
+            36
         );
+        std::env::set_var("FINALITY_DEPTH", default_config.finality_depth.to_string());
 
-        std::env::set_var("TELEMETRY_PORT", "abc");
-        assert!(matches!(
-            super::BridgeConfig::from_env(),
-            Err(crate::errors::BridgeError::EnvVarMalformed(
-                "TELEMETRY_PORT",
-                _
-            ))
-        ));
+        std::env::set_var("CITREA_SECRET_KEY", "not-a-key");
+        let signer = BridgeConfig::from_env(crate::config::ActorRole::Signer).unwrap();
+        assert!(signer
+            .signer_config()
+            .unwrap()
+            .expected_active_operators
+            .is_empty());
+        std::env::remove_var("CITREA_SECRET_KEY");
         std::env::set_var(
-            "TELEMETRY_PORT",
-            default_config.telemetry.as_ref().unwrap().port.to_string(),
+            "EXPECTED_ACTIVE_OPERATORS",
+            format!("{}, {}", test_xonly_pk(3), test_xonly_pk(4)),
         );
-        assert_eq!(super::BridgeConfig::from_env().unwrap(), default_config);
+        let signer = BridgeConfig::from_env(crate::config::ActorRole::Signer).unwrap();
+        assert_eq!(
+            signer.signer_config().unwrap().expected_active_operators,
+            [test_xonly_pk(3), test_xonly_pk(4)].into()
+        );
+        std::env::remove_var("EXPECTED_ACTIVE_OPERATORS");
+
+        std::env::set_var("OPERATOR_WITHDRAWAL_FEE_SATS", "100000");
+        std::env::set_var(
+            "OPERATOR_FEE_COLLECTOR_ADDRESS",
+            "bcrt1pvaua4gvvglk27al5trh337xz8l8zzhgzageky0xt0dgv64xee8tqwwvzmf",
+        );
+        std::env::set_var("AGGREGATOR_ENDPOINT", "http://127.0.0.1:17004");
+        std::env::remove_var("HEADER_CHAIN_PROOF_PATH");
+        let operator = BridgeConfig::from_env(crate::config::ActorRole::Operator)
+            .unwrap()
+            .operator_config()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            operator
+                .operator_fee_collector_address
+                .assume_checked()
+                .to_string(),
+            "bcrt1pvaua4gvvglk27al5trh337xz8l8zzhgzageky0xt0dgv64xee8tqwwvzmf"
+        );
+        assert_eq!(operator.hcp, crate::config::HcpConfig::default());
+        std::env::remove_var("OPERATOR_WITHDRAWAL_FEE_SATS");
+        std::env::remove_var("OPERATOR_FEE_COLLECTOR_ADDRESS");
+        std::env::remove_var("AGGREGATOR_ENDPOINT");
+        std::env::remove_var("ALLOWLIST_KEYS");
+        std::env::remove_var("NETWORK");
+        std::env::remove_var("FINALITY_DEPTH");
     }
 
     #[test]
     #[serial_test::serial]
-    fn get_protocol_paramset_from_env_vars() {
-        let default_config = REGTEST_PARAMSET;
-
-        std::env::set_var("NETWORK", default_config.network.to_string());
-        std::env::set_var("NUM_ROUND_TXS", default_config.num_round_txs.to_string());
-        std::env::set_var(
-            "NUM_KICKOFFS_PER_ROUND",
-            default_config.num_kickoffs_per_round.to_string(),
-        );
-        std::env::set_var(
-            "NUM_SIGNED_KICKOFFS",
-            default_config.num_signed_kickoffs.to_string(),
-        );
-        std::env::set_var(
-            "BRIDGE_AMOUNT",
-            default_config.bridge_amount.to_sat().to_string(),
-        );
-        std::env::set_var(
-            "KICKOFF_AMOUNT",
-            default_config.kickoff_amount.to_sat().to_string(),
-        );
-        std::env::set_var(
-            "OPERATOR_CHALLENGE_AMOUNT",
-            default_config
-                .operator_challenge_amount
-                .to_sat()
-                .to_string(),
-        );
-        std::env::set_var(
-            "COLLATERAL_FUNDING_AMOUNT",
-            default_config
-                .collateral_funding_amount
-                .to_sat()
-                .to_string(),
-        );
-        std::env::set_var(
-            "KICKOFF_BLOCKHASH_COMMIT_LENGTH",
-            default_config.kickoff_blockhash_commit_length.to_string(),
-        );
-        std::env::set_var(
-            "WATCHTOWER_CHALLENGE_BYTES",
-            default_config.watchtower_challenge_bytes.to_string(),
-        );
-        std::env::set_var(
-            "WINTERNITZ_LOG_D",
-            default_config.winternitz_log_d.to_string(),
-        );
-        std::env::set_var(
-            "USER_TAKES_AFTER",
-            default_config.user_takes_after.to_string(),
-        );
-        std::env::set_var(
-            "OPERATOR_CHALLENGE_TIMEOUT_TIMELOCK",
-            default_config
-                .operator_challenge_timeout_timelock
-                .to_string(),
-        );
-        std::env::set_var(
-            "OPERATOR_CHALLENGE_NACK_TIMELOCK",
-            default_config.operator_challenge_nack_timelock.to_string(),
-        );
-        std::env::set_var(
-            "DISPROVE_TIMEOUT_TIMELOCK",
-            default_config.disprove_timeout_timelock.to_string(),
-        );
-        std::env::set_var(
-            "ASSERT_TIMEOUT_TIMELOCK",
-            default_config.assert_timeout_timelock.to_string(),
-        );
-        std::env::set_var(
-            "OPERATOR_REIMBURSE_TIMELOCK",
-            default_config.operator_reimburse_timelock.to_string(),
-        );
-        std::env::set_var(
-            "WATCHTOWER_CHALLENGE_TIMEOUT_TIMELOCK",
-            default_config
-                .watchtower_challenge_timeout_timelock
-                .to_string(),
-        );
-        std::env::set_var("FINALITY_DEPTH", default_config.finality_depth.to_string());
-        std::env::set_var("START_HEIGHT", default_config.start_height.to_string());
-        std::env::set_var("GENESIS_HEIGHT", default_config.genesis_height.to_string());
-        std::env::set_var(
-            "GENESIS_CHAIN_STATE_HASH",
-            hex::encode(default_config.genesis_chain_state_hash),
-        );
-        std::env::set_var(
-            "LATEST_BLOCKHASH_TIMEOUT_TIMELOCK",
-            default_config.latest_blockhash_timeout_timelock.to_string(),
-        );
-
-        std::env::set_var(
-            "BRIDGE_NONSTANDARD",
-            default_config.bridge_nonstandard.to_string(),
-        );
-
-        assert_eq!(ProtocolParamset::from_env().unwrap(), default_config);
+    fn malformed_optional_limits_are_rejected() {
+        std::env::set_var("GRPC_REQ_CONCURRENCY_LIMIT", "not-a-number");
+        assert!(matches!(
+            GrpcLimits::from_env(),
+            Err(BridgeError::EnvVarMalformed(
+                "GRPC_REQ_CONCURRENCY_LIMIT",
+                _
+            ))
+        ));
+        std::env::remove_var("GRPC_REQ_CONCURRENCY_LIMIT");
     }
 }

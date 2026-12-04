@@ -1,0 +1,19 @@
+[package]
+name = "clementine-utils"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Logs to the console through libtest's output capture. Only for test builds: that writer panics
+# when stdout fails.
+test-utils = []
+
+[dependencies]
+clementine-primitives = { path = "../clementine-primitives" }
+clementine-errors = { path = "../clementine-errors" }
+bitcoin = { workspace = true, features = ["serde", "base64"] }
+eyre = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }

@@ -1,7 +1,10 @@
 use super::common::citrea::get_bridge_params;
 use crate::citrea::{CitreaClient, CitreaClientT, SATS_TO_WEI_MULTIPLIER};
 use crate::test::common::citrea::SECRET_KEYS;
-use crate::test::common::{citrea, create_test_config_with_thread_name};
+use crate::test::common::{
+    citrea::{self},
+    create_test_config_with_thread_name,
+};
 use crate::utils::initialize_logger;
 use alloy::primitives::FixedBytes;
 use alloy::primitives::U256;
@@ -9,6 +12,7 @@ use alloy::providers::Provider;
 use async_trait::async_trait;
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Txid};
+use circuits_lib::common::storage_proof::withdrawal_vout_storage_key;
 use citrea_e2e::{
     config::{BitcoinConfig, SequencerConfig, TestCaseConfig},
     framework::TestFramework,
@@ -20,7 +24,7 @@ struct CitreaWithdrawAndGetUTXO;
 #[async_trait]
 impl TestCase for CitreaWithdrawAndGetUTXO {
     fn bitcoin_config() -> BitcoinConfig {
-        crate::test::e2e_bitcoin_config(vec!["-dustrelayfee=0"])
+        crate::test::e2e_bitcoin_config(vec![])
     }
 
     fn test_config() -> TestCaseConfig {
@@ -40,10 +44,9 @@ impl TestCase for CitreaWithdrawAndGetUTXO {
     }
 
     async fn run_test(&mut self, f: &mut TestFramework) -> Result<()> {
+        let (sequencer, _full_node, _, _, da) =
+            citrea::start_citrea(Self::sequencer_config(), f).await?;
         crate::test::common::mark_citrea_e2e_test_started();
-        let (sequencer, _full_node, _, _, da) = citrea::start_citrea(Self::sequencer_config(), f)
-            .await
-            .unwrap();
 
         let mut config = create_test_config_with_thread_name().await;
         citrea::update_config_with_citrea_e2e_values(
@@ -51,11 +54,15 @@ impl TestCase for CitreaWithdrawAndGetUTXO {
             da.get(0).expect("There is a bitcoin node"),
             sequencer,
             None,
-        );
+        )
+        .await?;
 
         // `Bridge.withdraw` does not check Bitcoin inclusion; only `safeWithdraw` does.
         // A live Bitcoin tx cannot have vout `u32::MAX`, but the unguarded path still stores it.
-        let withdrawal_utxo = OutPoint::new(Txid::from_byte_array([0x11; 32]), u32::MAX);
+        // `u32::MAX` reads the same in both byte orders, so the second vout has distinct bytes to
+        // catch a byte-order error when decoding the vout storage slot.
+        let withdrawal_utxos = [u32::MAX, 0x0102_0304]
+            .map(|vout| OutPoint::new(Txid::from_byte_array([0x11; 32]), vout));
 
         let citrea_client = CitreaClient::new(
             config.citrea_rpc_url.clone(),
@@ -63,6 +70,7 @@ impl TestCase for CitreaWithdrawAndGetUTXO {
             config.citrea_chain_id,
             Some(SECRET_KEYS[0].to_string().parse().unwrap()),
             config.citrea_request_timeout,
+            config.citrea_max_fee_per_gas,
         )
         .await
         .unwrap();
@@ -83,28 +91,25 @@ impl TestCase for CitreaWithdrawAndGetUTXO {
             .unwrap();
         assert_eq!(withdrawal_count, U256::from(0));
 
-        let withdrawal_tx_height_block_height = sequencer
-            .client
-            .ledger_get_head_l2_block_height()
-            .await
-            .unwrap()
-            + 1;
-        let citrea_withdrawal_tx = citrea_client
-            .contract
-            .withdraw(
-                FixedBytes::from(withdrawal_utxo.txid.to_raw_hash().to_byte_array()),
-                FixedBytes::from(withdrawal_utxo.vout.to_le_bytes()),
-            )
-            .value(U256::from(
-                config.protocol_paramset().bridge_amount.to_sat() * SATS_TO_WEI_MULTIPLIER,
-            ))
-            .send()
-            .await
-            .unwrap();
-        sequencer.client.send_publish_batch_request().await.unwrap();
-
-        let receipt = citrea_withdrawal_tx.get_receipt().await.unwrap();
-        println!("Citrea withdrawal tx receipt: {receipt:?}");
+        for withdrawal_utxo in &withdrawal_utxos {
+            let citrea_withdrawal_tx = citrea_client
+                .contract
+                .withdraw(
+                    FixedBytes::from(withdrawal_utxo.txid.to_raw_hash().to_byte_array()),
+                    FixedBytes::from(withdrawal_utxo.vout.to_le_bytes()),
+                )
+                .value(U256::from(
+                    config.protocol_paramset().bridge_amount.to_sat() * SATS_TO_WEI_MULTIPLIER,
+                ))
+                .send()
+                .await
+                .unwrap();
+            let receipt =
+                citrea::confirm_e2e_tx(citrea_withdrawal_tx, "Citrea withdrawal", sequencer)
+                    .await
+                    .unwrap();
+            println!("Citrea withdrawal tx receipt: {receipt:?}");
+        }
 
         let withdrawal_count = citrea_client
             .contract
@@ -112,25 +117,37 @@ impl TestCase for CitreaWithdrawAndGetUTXO {
             .call()
             .await
             .unwrap();
-        assert_eq!(withdrawal_count, U256::from(1));
+        assert_eq!(withdrawal_count, U256::from(withdrawal_utxos.len()));
 
-        let stored_utxo = citrea_client
-            .contract
-            .withdrawalUTXOs(U256::ZERO)
-            .call()
+        let l2_height = citrea_client.get_current_l2_block_height().await.unwrap();
+        let proofs = citrea_client
+            .get_raw_storage_proofs(
+                *citrea_client.contract.address(),
+                u64::from(l2_height),
+                (0..withdrawal_utxos.len() as u32)
+                    .map(withdrawal_vout_storage_key)
+                    .collect(),
+            )
             .await
             .unwrap();
-        assert_eq!(stored_utxo.txId.0, withdrawal_utxo.txid.to_byte_array());
-        assert_eq!(
-            u32::from_le_bytes(stored_utxo.outputId.0),
-            withdrawal_utxo.vout
-        );
 
-        let utxos = citrea_client
-            .collect_withdrawal_utxos(None, withdrawal_tx_height_block_height)
-            .await
-            .unwrap();
-        assert_eq!(withdrawal_utxo, utxos[0].1);
+        for (index, (withdrawal_utxo, proof)) in withdrawal_utxos.iter().zip(&proofs).enumerate() {
+            let stored_utxo = citrea_client
+                .contract
+                .withdrawalUTXOs(U256::from(index))
+                .call()
+                .await
+                .unwrap();
+            assert_eq!(stored_utxo.txId.0, withdrawal_utxo.txid.to_byte_array());
+            assert_eq!(
+                u32::from_le_bytes(stored_utxo.outputId.0),
+                withdrawal_utxo.vout
+            );
+
+            let buf: [u8; 32] = proof.value.to_be_bytes();
+            let vout = u32::from_le_bytes(buf[28..32].try_into().expect("vout is 4 bytes"));
+            assert_eq!(vout, withdrawal_utxo.vout);
+        }
 
         Ok(())
     }

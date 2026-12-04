@@ -1,0 +1,15 @@
+[package]
+name = "tx-builder"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+publish = false
+
+[dependencies]
+bitcoin = { workspace = true, features = ["serde", "base64"] }
+winternitz = { workspace = true, features = ["script"] }
+clementine-errors = { path = "../clementine-errors" }
+clementine-primitives = { path = "../clementine-primitives" }
+eyre = { workspace = true }

@@ -1,4 +1,5 @@
 [toolchain]
-channel = "1.97"
-components = ["rustfmt", "rust-src", "clippy"]
+# Release builds use the Rust in the scripts/docker/Dockerfile and crates/clementine-tx-sender/Dockerfile builder images; keep all on the same version.
+channel = "1.99.1"
+components = ["rustfmt", "rust-src", "clippy", "rust-analyzer"]
 profile = "minimal"

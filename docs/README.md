@@ -6,9 +6,9 @@ rather a higher view of the Clementine. To view code documentation, please visit
 
 - [The Design of Clementine](design.md): Design and technicals of Clementine
 - [Usage](usage.md): How to use Clementine
+- [clementine-cli](cli.md): How to call your node with the CLI
 
 ## Circuits
 
 - [Header Chain Circuit](header-chain-circuit.md)
-- [Work Only Circuit](work-only-circuit.md)
-- [Bridge Circuit](bridge-circuit.md)
+- [SP1](sp1.md): Proofs, program keys and building the guests

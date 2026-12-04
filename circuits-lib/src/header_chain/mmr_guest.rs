@@ -68,4 +68,81 @@ impl MMRGuest {
         }
         self.subroots.get(mmr_proof.subroot_idx) == Some(&current_hash)
     }
+
+    pub fn leaf_index_from_proof_position(&self, mmr_proof: &MMRInclusionProof) -> Option<u32> {
+        if self.size == 0 {
+            return None;
+        }
+
+        let mut leaf_index = 0u32;
+        let mut current_subroot_idx = 0usize;
+        for bit in (0..=31 - self.size.leading_zeros()).rev() {
+            let subtree_size = 1u32 << bit;
+            if self.size & subtree_size == 0 {
+                continue;
+            }
+
+            if current_subroot_idx == mmr_proof.subroot_idx {
+                if mmr_proof.internal_idx < subtree_size {
+                    return leaf_index.checked_add(mmr_proof.internal_idx);
+                }
+                return None;
+            }
+
+            leaf_index = leaf_index.checked_add(subtree_size)?;
+            current_subroot_idx += 1;
+        }
+
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MMRGuest;
+    use crate::header_chain::mmr_native::{MMRInclusionProof, MMRNative};
+
+    #[test]
+    fn maps_proof_position_back_to_leaf_index() {
+        let mut mmr_native = MMRNative::new();
+        let mut mmr_guest = MMRGuest::new();
+
+        for size in 1..128u32 {
+            let leaf = [size as u8; 32];
+            mmr_native.append(leaf);
+            mmr_guest.append(leaf);
+
+            for expected_index in 0..size {
+                let (_, proof) = mmr_native.generate_proof(expected_index).unwrap();
+                assert_eq!(
+                    mmr_guest.leaf_index_from_proof_position(&proof),
+                    Some(expected_index),
+                    "invalid index mapping for size {size}, index {expected_index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_proof_positions() {
+        let mut mmr_guest = MMRGuest::new();
+        mmr_guest.append([0; 32]);
+
+        assert_eq!(
+            mmr_guest.leaf_index_from_proof_position(&MMRInclusionProof {
+                subroot_idx: 1,
+                internal_idx: 0,
+                inclusion_proof: vec![],
+            }),
+            None
+        );
+        assert_eq!(
+            mmr_guest.leaf_index_from_proof_position(&MMRInclusionProof {
+                subroot_idx: 0,
+                internal_idx: 1,
+                inclusion_proof: vec![],
+            }),
+            None
+        );
+    }
 }

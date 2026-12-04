@@ -9,116 +9,121 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
-  actions: read
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ (github.ref != 'refs/heads/main') }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_LOG: warn
   SP1_PROVER: mock
-  RUST_MIN_STACK: 33554432
 
 jobs:
   formatting:
     name: Check formatting
     runs-on: ubicloud-standard-2
-
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Run Cargo fmt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check Rust formatting
         run: cargo fmt --check
 
   linting:
     name: Check linting
     runs-on: ubicloud-standard-2
-
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-prerequisites
-      - name: Install cargo-clippy
+      - name: Install Clippy for the repository toolchain
         run: rustup component add clippy
       - name: Restore Cargo cache
         uses: ./.github/actions/cargo-cache
         with:
           key: clippy
-      - name: Run Cargo clippy
-        run: cargo clippy --no-deps --all-targets --all-features -- -Dwarnings
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --no-deps --all-targets --all-features -- -D warnings
+      # Clippy regenerates the code with protoc. Release builds have no protoc and
+      # use the checked-in code.
+      - name: Check generated protobuf code
+        run: git diff --exit-code -- core/src/proto
 
   udeps:
     name: Check unused dependencies
     runs-on: ubicloud-standard-2
-
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-prerequisites
-
-      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb # nightly
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
         with:
           toolchain: nightly
-      - uses: taiki-e/install-action@25e4188b2aea5fd601c020b08c66a33a390d96b7 # cargo-udeps
+      - uses: taiki-e/install-action@a7992b5b5ccc87ef6fc226752f64a67294f24845 # cargo-udeps
         with:
           tool: cargo-udeps
-
       - name: Restore Cargo cache
         uses: ./.github/actions/cargo-cache
         with:
           key: udeps
-
       - name: Run cargo-udeps
         env:
           RUSTFLAGS: -A warnings
         # The repository toolchain file takes precedence over rustup's default.
-        run: cargo +nightly udeps --locked --workspace --all-features --all-targets
+        # cargo-udeps depends on nightly and crates.io, so retry transient failures.
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            if cargo +nightly udeps --locked --workspace --all-features --all-targets; then
+              exit 0
+            fi
+            echo "cargo-udeps failed (attempt ${attempt}/3)" >&2
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
 
   docs:
     name: Check documentation build
     runs-on: ubicloud-standard-2
-
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-prerequisites
       - name: Restore Cargo cache
         uses: ./.github/actions/cargo-cache
         with:
           key: docs
       - name: Build documentation
-        run: cargo doc --no-deps --all-features --document-private-items
+        run: cargo doc --locked --workspace --no-deps --all-features --document-private-items
 
   codespell:
     name: Check spelling
     runs-on: ubicloud-standard-2
-    if: github.event.pull_request.draft == false
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
-
       - name: Install codespell
         run: pip install codespell
-
       - name: Run codespell
-        run: |
-          codespell --skip="*.lock,./target" -I="codespell_ignore.txt"
+        run: codespell --skip="*.lock,*/target/*" -I codespell_ignore.txt
 
   check_for_todos:
     name: Check for TODOs
     runs-on: ubicloud-standard-2
     if: github.event.pull_request.draft == false
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check for TODOs
         run: |
-          if git grep -I -i "TODO" -- ':!docs' ':!*.md' ':!*.txt' ':!*.rst' ':!*.lock' ':!target' ':!scripts' ':!tests' ':!examples' ':!**/code_checks.yml'; then
-            echo "Found TODOs in code directories. Please address them before merging.";
-            exit 1;
-          else
-            echo "No TODOs found in code directories.";
+          if git grep -i "TODO" -- ':!docs' ':!*.md' ':!*.txt' ':!*.rst' ':!*.lock' ':!target' ':!scripts' ':!tests' ':!examples' ':!**/code_checks.yml'; then
+            echo "Found TODOs in code directories. Please address them before merging."
+            exit 1
           fi
+          echo "No TODOs found in code directories."

@@ -1,0 +1,550 @@
+syntax = "proto3";
+package clementine;
+
+message Empty {}
+
+message Txid { bytes txid = 1; }
+
+message Outpoint {
+  Txid txid = 1;
+  uint32 vout = 2;
+}
+
+message Outpoints { repeated Outpoint outpoints = 1; }
+
+message OrderedSignatures { repeated bytes signatures = 1; }
+
+message SendDepositSignaturesRequest {
+  Txid move_txid = 1;
+  XOnlyPublicKeyRpc operator_xonly_pk = 2;
+}
+
+message SendDepositSignaturesResponse {
+  DepositParams deposit_params = 1;
+  OrderedSignatures signatures = 2;
+}
+
+message DepositParams {
+  Deposit deposit = 1;
+  XOnlyPublicKeys signers = 2;
+  SecurityCouncil security_council = 3;
+  uint32 bridge_version = 4;
+}
+
+message SecurityCouncil {
+  repeated bytes pks = 1;
+  uint32 threshold = 2;
+}
+
+message Deposit {
+  /// User's deposit UTXO.
+  Outpoint deposit_outpoint = 1;
+  oneof deposit_data {
+    BaseDeposit base_deposit = 2;
+    ReplacementDeposit replacement_deposit = 3;
+  }
+}
+
+message ReplacementDeposit {
+  // Move to vault txid that is being replaced.
+  Txid old_move_txid = 1;
+}
+
+// A new original deposit request's details.
+message BaseDeposit {
+  // User's EVM address.
+  bytes evm_address = 1;
+  // User's recovery taproot address.
+  string recovery_taproot_address = 2;
+}
+
+enum FeeType {
+  UNSPECIFIED = 0;
+  CPFP = 1;
+  RBF = 2;
+  NO_FUNDING = 3;
+  RBF_WTXID_GRIND = 4;
+}
+
+enum KickoffSlotKind {
+  KICKOFF_SLOT_KIND_UNSPECIFIED = 0;
+  KICKOFF_SLOT_KIND_REGULAR = 1;
+  KICKOFF_SLOT_KIND_EXTENDED = 2;
+}
+
+message KickoffId {
+  bytes operator_xonly_pk = 1;
+  // Zero-based protocol round index.
+  uint32 round_idx = 2;
+  // Index of the kickoff within its slot kind.
+  uint32 slot_index = 3;
+  KickoffSlotKind slot_kind = 4;
+}
+
+message TransactionRequest {
+  Outpoint deposit_outpoint = 1;
+  KickoffId kickoff_id = 2;
+}
+
+// Operator --------------------------------------------------------------------
+
+message SchnorrSig { bytes schnorr_sig = 1; }
+
+message WithdrawParams {
+  // The ID of the withdrawal in Citrea
+  uint32 withdrawal_id = 1;
+  // User's [`bitcoin::sighash::TapSighashType::SinglePlusAnyoneCanPay`]
+  // signature
+  bytes input_signature = 2;
+  // User's UTXO to claim the deposit
+  Outpoint input_outpoint = 3;
+  // The withdrawal output's script_pubkey (user's signature is only valid for
+  // this pubkey)
+  bytes output_script_pubkey = 4;
+  // The withdrawal output's amount (user's signature is only valid for this
+  // amount)
+  uint64 output_amount = 5;
+}
+
+message XOnlyPublicKeyRpc { bytes xonly_pk = 1; }
+
+// One distinct error of a background task. A repeat of the same error string
+// updates this entry instead of adding another.
+message TaskError {
+  string error = 1;
+  // Unix seconds of the latest occurrence.
+  int64 occurred_at = 2;
+  // Occurrences of this error string since it last became one of the listed
+  // errors. A string that newer errors pushed out of the list starts again at
+  // one when it comes back.
+  uint32 occurrence_count = 3;
+}
+
+// The recent errors of one background task since the node started.
+message TaskErrors {
+  // TaskVariant name, for example "TxSender".
+  string task = 1;
+  // At most three distinct errors, newest first.
+  repeated TaskError errors = 2;
+  // Every error of this task since the node started, including the errors no
+  // longer listed.
+  uint32 error_count = 3;
+}
+
+message EntityError { string error = 1; }
+
+message EntityStatus {
+  optional uint64 wallet_balance_sats = 1;
+  optional uint32 tx_sender_synced_height = 2;
+  optional uint32 hcp_last_proven_height = 4;
+  // One entry per task that has failed since the node started.
+  repeated TaskErrors task_errors = 5;
+  optional uint32 rpc_tip_height = 6;
+  optional uint32 state_manager_scanned_height = 7;
+  optional uint64 btc_fee_rate_sat_vb = 8;
+  optional uint32 citrea_l2_block_height = 9;
+  optional uint64 payout_wallet_available_utxos = 10;
+  optional uint64 payout_wallet_reserved_utxos = 11;
+}
+
+enum EntityType {
+  ENTITY_UNKNOWN = 0;
+  OPERATOR = 1;
+  SIGNER = 2;
+  AGGREGATOR = 3;
+  WATCHTOWER = 4;
+}
+
+message EntityId {
+  EntityType kind = 1;
+  string id = 2;
+}
+
+message EntityStatusWithId {
+  EntityId entity_id = 1;
+  oneof status_result {
+    EntityStatus status = 2;
+    EntityError err = 3;
+  }
+}
+
+// Parameters related to protocol configuration that can affect contract
+// transactions, Citrea proof verification, and version compatibility. This
+// must not include sensitive information.
+message CompatibilityParamsRPC {
+  // Bitcoin network name of the embedded protocol paramset.
+  string network = 1;
+  SecurityCouncil security_council = 2;
+  uint32 citrea_chain_id = 3;
+  string clementine_version = 4;
+}
+
+message EntityDataWithId {
+  EntityId entity_id = 1;
+  oneof data_result {
+    CompatibilityParamsRPC data = 2;
+    string error = 3;
+  }
+}
+
+message EntitiesCompatibilityData {
+  repeated EntityDataWithId entities_compatibility_data = 1;
+}
+
+message EntityStatuses { repeated EntityStatusWithId entity_statuses = 1; }
+
+// Public addresses relevant to one actor's role. Fields that do not apply to
+// the actor's role (or optional keys that are unset) are omitted.
+message EntityAddresses {
+  // Actor's x-only public key (hex).
+  string xonly_pk = 1;
+  // Operator's collateral funding Taproot address (operator only).
+  optional string collateral_address = 2;
+  // Operator's derived Taproot payout and reimbursement wallet address
+  // (operator only).
+  optional string payout_wallet_address = 3;
+  // Operator's configured withdrawal fee collector address (operator only).
+  optional string fee_collector_address = 4;
+  // Bitcoin Core wallet address used for TxSender fees (and aggregator setup
+  // funding). Set for operator, watchtower, and aggregator.
+  optional string bitcoin_wallet_address = 5;
+  // TxSender's derived Taproot fee-payer address. Observability only: do not
+  // fund directly, because TxSender only spends fee payers it created itself.
+  // Set for operator, watchtower, and aggregator.
+  optional string tx_sender_fee_payer_address = 6;
+  // Citrea EVM address (0x-prefixed EIP-55 checksummed hex) when
+  // CITREA_SECRET_KEY is configured (required on aggregator, optional on
+  // operator and watchtower).
+  optional string citrea_address = 7;
+  // Bitcoin Core wallet balance in satoshis (operator, watchtower, aggregator).
+  optional uint64 bitcoin_wallet_balance_sats = 8;
+  // Unspent satoshis currently held in TxSender-tracked fee-payer and released
+  // outputs on tx_sender_fee_payer_address (operator, watchtower, aggregator).
+  optional uint64 tx_sender_fee_payer_balance_sats = 9;
+  // Succinct SP1 prover network signer address (0x-prefixed EIP-55 checksummed
+  // hex) when SP1_PROVER=network and NETWORK_PRIVATE_KEY is set (operator and
+  // watchtower).
+  optional string sp1_network_address = 10;
+  // Succinct SP1 prover network PROVE credit balance in wei (18 decimals,
+  // decimal string), when sp1_network_address is set and the query succeeds.
+  optional string sp1_network_prove_balance_wei = 11;
+}
+
+message EntityAddressesWithId {
+  EntityId entity_id = 1;
+  oneof addresses_result {
+    EntityAddresses addresses = 2;
+    EntityError err = 3;
+  }
+}
+
+message EntitiesAddresses {
+  repeated EntityAddressesWithId entity_addresses = 1;
+}
+
+// Common RPCs that every actor serves next to its role service.
+service ClementineEntity {
+  // Returns the node's x-only public key.
+  rpc GetXonlyPk(Empty) returns (XOnlyPublicKeyRpc) {}
+
+  // Returns the protocol params that can affect transactions, Citrea state
+  // verification, and version compatibility.
+  rpc GetCompatibilityParams(Empty) returns (CompatibilityParamsRPC) {}
+
+  // Returns the current status of the node's background tasks and their last
+  // synced heights.
+  rpc GetCurrentStatus(Empty) returns (EntityStatus) {}
+
+  // Returns the public addresses relevant to this node's role.
+  rpc GetAddresses(Empty) returns (EntityAddresses) {}
+
+  rpc Vergen(Empty) returns (VergenResponse) {}
+}
+
+// An operator is responsible for paying withdrawals.
+service ClementineOperator {
+  // Runs the operator side of the watchtower garbled setup. Payloads are Borsh
+  // encoded so the protocol structs can evolve independently from protobuf.
+  rpc WatchtowerSetup(stream WatchtowerSetupFrame)
+      returns (stream WatchtowerSetupFrame) {}
+
+  // Prepares a withdrawal if it's profitable and the withdrawal is correct and
+  // registered in Citrea bridge contract. If withdrawal is accepted, the payout
+  // tx will be added to the TxSender and success is returned, otherwise an
+  // error is returned. Note: This is intended for operator's own use, so it
+  // doesn't include a signature from aggregator.
+  rpc InternalWithdraw(WithdrawParams) returns (RawSignedTx) {}
+
+  // First, if verification address in operator's config is set, the signature
+  // in rpc is checked to see if it was signed by the verification address. Then
+  // prepares a withdrawal if it's profitable and the withdrawal is correct and
+  // registered in Citrea bridge contract. If withdrawal is accepted, the payout
+  // tx will be added to the TxSender and success is returned, otherwise an
+  // error is returned.
+  rpc Withdraw(WithdrawParamsWithSig) returns (RawSignedTx) {}
+
+  // Sends the given outpoints to the operator's Bitcoin Core wallet and
+  // broadcasts the transaction. Each outpoint must pay to the operator or
+  // derived payout-wallet address. Collateral and payout-wallet outpoints
+  // reserved by queued withdrawals are rejected.
+  //
+  // Operator's own use only (TLS self).
+  rpc InternalTransferToBtcWallet(Outpoints) returns (RawSignedTx) {}
+
+  // Signs all tx's it can according to given transaction type (use it with
+  // AllNeededForDeposit to get almost all tx's) Creates the transactions
+  // denoted by the deposit and operator_idx, round_idx, and kickoff slot. It
+  // will create the transaction and sign it with the operator's private key
+  // and/or saved signer multisig signatures.
+  //
+  // # Parameters
+  // - deposit_params: User's deposit information
+  // - transaction_type: Requested Transaction type
+  // - kickoff_id: Operator's kickoff ID
+  //
+  // # Returns
+  // - Raw signed transactions that the entity can sign (no asserts and
+  // watchtower challenge)
+  // - The kickoff round's manual burn path: BurnConnectors, and the
+  // BurnChallenges every garbled setup presigned
+  //
+  // Used in tests, and to burn freezes manually
+  rpc InternalCreateSignedTxs(TransactionRequest) returns (SignedTxsWithType) {}
+
+  rpc InternalEndRound(Empty) returns (Empty) {}
+}
+
+// Signer --------------------------------------------------------------------
+
+message OptimisticWithdrawParams {
+  WithdrawParams withdrawal = 1;
+  // An ECDSA signature (of citrea/aggregator) over the withdrawal params
+  // to authenticate the withdrawal params. This will be signed manually by
+  // citrea after manual verification of the optimistic payout.
+  optional string verification_signature = 2;
+}
+
+message WithdrawParamsWithSig {
+  WithdrawParams withdrawal = 1;
+  // An ECDSA signature (of citrea/aggregator) over the withdrawal params
+  // to authenticate the withdrawal params. This will be signed manually by
+  // citrea after manual verification of the optimistic payout. This message
+  // contains same data as the one in Optimistic Payout signature, but with a
+  // different message name, so that the same signature can't be used for both
+  // optimistic payout and normal withdrawal.
+  optional string verification_signature = 2;
+}
+
+message OperatorDepositSignRequest {
+  DepositParams deposit_params = 1;
+  XOnlyPublicKeyRpc operator_xonly_pk = 2;
+}
+
+message SaveDepositSigsRequest {
+  DepositParams deposit_params = 1;
+  XOnlyPublicKeyRpc operator_xonly_pk = 2;
+  OrderedSignatures signatures = 3;
+}
+
+message FinalizeDepositRequest { DepositParams deposit_params = 1; }
+
+message FinalizeDepositResponse {
+  bytes move_to_vault_signature = 1;
+  bytes emergency_stop_signature = 2;
+}
+
+// Input of the aggregator's withdraw function.
+// It contains the withdrawal params along with the verification signature that
+// signs the withdrawal params. It also contains the operator's xonly public
+// keys that the withdrawal request should be sent to. If the list is empty, the
+// withdrawal will be sent to all operators.
+message AggregatorWithdrawalInput {
+  WithdrawParamsWithSig withdrawal = 1;
+  repeated XOnlyPublicKeyRpc operator_xonly_pks = 2;
+}
+
+message OptimisticPayoutParams { OptimisticWithdrawParams opt_withdrawal = 1; }
+
+message SetupPairResult {
+  bytes operator_xonly_pk = 1;
+  bytes watchtower_xonly_pk = 2;
+  oneof result {
+    string circuit_generated_tx_hex = 3;
+    string error = 4;
+  }
+  // Non-empty when setup generated the final transaction but Success delivery
+  // to one or both participants failed.
+  string success_warning = 5;
+}
+
+// An operator, signer or watchtower that could not take part in setup.
+message EntitySetupError {
+  EntityId entity_id = 1;
+  string error = 2;
+}
+
+message SetupResponse {
+  repeated bytes signer_xonly_pks = 1;
+  repeated bytes operator_xonly_pks = 2;
+  // One result per operator-watchtower pair that ran.
+  repeated SetupPairResult pair_results = 3;
+  repeated bytes watchtower_xonly_pks = 4;
+  repeated EntitySetupError entity_errors = 5;
+}
+
+message XOnlyPublicKeys { repeated bytes xonly_pks = 1; }
+
+message VergenResponse { string response = 1; }
+
+message WatchtowerSetupFrame {
+  // One chunk of a Borsh-serialized setup message.
+  bytes chunk = 1;
+  // Set on the final chunk of a message.
+  bool last = 2;
+}
+
+service ClementineSigner {
+  // Returns direct Schnorr signatures for one operator's signer-controlled
+  // deposit inputs in canonical sighash order.
+  rpc SignDeposit(OperatorDepositSignRequest) returns (OrderedSignatures) {}
+
+  // Saves all signers' ordered deposit signatures for one operator.
+  rpc SaveDepositSigs(SaveDepositSigsRequest) returns (Empty) {}
+
+  // Returns move-to-vault and emergency-stop signatures after all active
+  // operators' deposit signatures are stored locally.
+  rpc FinalizeDeposit(FinalizeDepositRequest)
+      returns (FinalizeDepositResponse) {}
+
+  // Signs the optimistic payout tx's signer-controlled input.
+  rpc OptimisticPayoutSign(OptimisticPayoutParams) returns (SchnorrSig) {}
+
+  rpc SendDepositSignatures(SendDepositSignaturesRequest)
+      returns (SendDepositSignaturesResponse) {}
+}
+
+// Watchtower -----------------------------------------------------------------
+
+service ClementineWatchtower {
+  // Runs the watchtower side of the garbled circuit setup.
+  rpc WatchtowerSetup(stream WatchtowerSetupFrame)
+      returns (stream WatchtowerSetupFrame) {}
+
+  // Test/debug helper for watchtower-signable transactions.
+  rpc InternalCreateSignedTxs(TransactionRequest) returns (SignedTxsWithType) {}
+}
+
+// Aggregator ------------------------------------------------------------------
+
+message RawSignedTx { bytes raw_tx = 1; }
+
+message SendTxRequest {
+  RawSignedTx raw_tx = 1;
+  FeeType fee_type = 2;
+}
+
+message SignedTxWithType {
+  // Debug label for the Rust TransactionType (Debug format).
+  string transaction_type = 1;
+  bytes raw_tx = 2;
+}
+
+message SignedTxsWithType { repeated SignedTxWithType signed_txs = 1; }
+
+message OperatorWithrawalResponse {
+  XOnlyPublicKeyRpc operator_xonly_pk = 1;
+  oneof response {
+    RawSignedTx raw_tx = 2;
+    string error = 3;
+  }
+}
+
+message AggregatorWithdrawResponse {
+  repeated OperatorWithrawalResponse withdraw_responses = 1;
+}
+
+message GetEmergencyStopTxRequest { repeated Txid txids = 1; }
+
+message EncryptedEmergencyStopTx {
+  Txid move_txid = 1;
+  bytes encrypted_tx = 2;
+}
+
+// Only the requested move txids that have a stored emergency stop tx, in no particular order.
+message GetEmergencyStopTxResponse {
+  repeated EncryptedEmergencyStopTx emergency_stop_txs = 1;
+}
+
+message TrackDepositRequest { Outpoint deposit_outpoint = 1; }
+
+message MissingDepositSigner {
+  XOnlyPublicKeyRpc signer = 1;
+  // Empty until that signer attempt fails. Timeouts use "timed out".
+  string error = 2;
+}
+
+message OperatorReimburseSignatureStatus {
+  XOnlyPublicKeyRpc operator = 1;
+  bool complete = 2;
+  repeated MissingDepositSigner missing_signers = 3;
+}
+
+message TrackDepositResponse {
+  Txid move_txid = 1;
+  string signed_move_tx_hex = 2;
+  repeated MissingDepositSigner missing_move_tx_signers = 3;
+  repeated OperatorReimburseSignatureStatus operator_reimburse_signatures = 4;
+  // Most recent deposit-wide validation or worker failure.
+  string error = 5;
+}
+
+service ClementineAggregator {
+  // Returns the compatibility data from all entities
+  rpc GetCompatibilityDataFromEntities(Empty)
+      returns (EntitiesCompatibilityData) {}
+
+  // Runs garbled setup for operator and watchtower pairs that do not have a
+  // registered setup yet.
+  //
+  // Used by the clementine-backend service
+  rpc Setup(Empty) returns (SetupResponse) {}
+
+  // Validates and accepts a deposit for asynchronous signing and submission.
+  //
+  // Used by the clementine-backend service to initiate a deposit.
+  rpc NewDeposit(Deposit) returns (Txid) {}
+
+  // Returns signing progress for an accepted deposit.
+  rpc TrackDeposit(TrackDepositRequest) returns (TrackDepositResponse) {}
+
+  rpc SendDepositSignatures(SendDepositSignaturesRequest)
+      returns (SendDepositSignaturesResponse) {}
+
+  // Call's withdraw on all operators
+  // Used by the clementine-backend service to initiate a withdrawal
+  // If the operator's xonly public keys list is empty, the withdrawal will be
+  // sent to all operators. If not, only the operators in the list will be sent
+  // the withdrawal request.
+  rpc Withdraw(AggregatorWithdrawalInput) returns (AggregatorWithdrawResponse) {
+  }
+
+  // Perform an optimistic payout to reimburse a peg-out from Citrea
+  rpc OptimisticPayout(OptimisticWithdrawParams) returns (RawSignedTx) {}
+
+  // Send a pre-signed tx to the network
+  rpc InternalSendTx(SendTxRequest) returns (Empty) {}
+
+  // Returns the current status of every configured entity and of the
+  // aggregator itself.
+  rpc GetEntityStatuses(Empty) returns (EntityStatuses) {}
+
+  // Returns the public addresses of every configured entity and of the
+  // aggregator itself.
+  rpc GetEntityAddresses(Empty) returns (EntitiesAddresses) {}
+
+  // Creates an emergency stop tx that won't be broadcasted.
+  // Tx will have around 3 sats/vbyte fee.
+  // Set add_anchor to true to add an anchor output for cpfp..
+  rpc InternalGetEmergencyStopTx(GetEmergencyStopTxRequest)
+      returns (GetEmergencyStopTxResponse) {}
+}

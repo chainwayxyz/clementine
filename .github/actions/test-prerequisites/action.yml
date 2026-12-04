@@ -1,35 +1,23 @@
-# Start required services for testing Clementine.
+# Install services required for Clementine tests.
 
-name: Clementine Test Services
-description: "Start services required for testing Clementine"
+name: Clementine Test Prerequisites
+description: Install the Bitcoin Core binaries used by Clementine tests
 
 inputs:
-  bitvm-cache-key:
-    description: >-
-      BitVM cache key prefix. A cache hit is never saved again, so jobs that generate
-      different BitVM caches (development or production key) need different prefixes.
-    default: sp1-bitvm
   bitcoin-version:
-    description: Bitcoin Core version to install; keep it in step with E2E_BITCOIN_DOCKER_IMAGE
-    default: "30.4"
+    description: Bitcoin Core version to install
+    default: "32.1"
   bitcoin-sha256:
     description: >-
       SHA-256 of the x86_64 Linux archive, from bitcoincore.org's SHA256SUMS checked against the
       builder signatures in SHA256SUMS.asc
-    default: 051a18c595d9a27df23cb7187ff9fb343e90943cb142af751e12787806500c3d
+    default: 61545c17c3120fb7412f896d248b11993af04ec8817aad3649c55b2afb044963
 
 runs:
-  using: "composite"
-
+  using: composite
   steps:
-    - name: Cache program-specific SP1 BitVM scripts
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      with:
-        path: '**/bitvm_cache_sp1_*.bin'
-        key: ${{ inputs.bitvm-cache-key }}-${{ hashFiles('sp1-circuits/elfs/manifest.json', 'sp1-bitvm/**') }}
-
     - name: Cache Bitcoin Core
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: bitcoin-${{ inputs.bitcoin-version }}-x86_64-linux-gnu.tar.gz
         key: bitcoin-${{ inputs.bitcoin-version }}-x86_64-linux-gnu-${{ inputs.bitcoin-sha256 }}

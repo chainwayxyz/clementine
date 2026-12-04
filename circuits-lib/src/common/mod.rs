@@ -3,63 +3,50 @@
 //! It includes definitions for constants related to the bridge amount, number of outputs, transaction assertions, and watchtowers.
 //! It also provides hashing functions for cryptographic operations, such as double SHA256 and single SHA256 hashing,
 //! as well as a utility function to hash two nodes together.
-//! The `ZkvmGuest` trait defines the guest interface for reading from the host, committing data
-//! and verifying proofs.
+//! The `ZkvmGuest` trait defines the interface for zkVM guest interactions,
+//! allowing for reading from the host, committing data, and verifying proofs.
 
+pub mod claimed_block;
 pub mod constants;
+pub mod groth16;
 pub mod hashes;
-pub mod programs;
-pub mod sp1;
-pub mod sp1_programs;
+pub mod header_chain;
+pub mod kickoff;
+pub mod light_client;
+pub mod merkle_tree;
+pub mod network;
+pub mod op_return;
+pub mod operator_payout;
+pub mod program_key;
+pub mod receipt;
+pub mod recursive_proof;
+pub mod spv;
+pub mod storage_proof;
+pub mod taproot;
+#[cfg(test)]
+pub mod test_data;
+pub mod transaction;
 pub mod verification_mode;
 pub mod zkvm;
 
-/// A Bitcoin network that the circuits can be compiled for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuildNetwork {
-    Mainnet,
-    Testnet4,
-    Signet,
-    Regtest,
-}
-
-/// The network this crate is compiled for: `BITCOIN_NETWORK`, or mainnet if it is unset.
-/// Any other value fails the build. The crate's own unit tests use testnet4.
-pub const BUILD_NETWORK: BuildNetwork = if cfg!(test) {
-    BuildNetwork::Testnet4
-} else {
-    parse_build_network(option_env!("BITCOIN_NETWORK"))
+pub const NETWORK_TYPE: &str = {
+    #[cfg(test)]
+    {
+        "testnet4"
+    }
+    #[cfg(not(test))]
+    {
+        match option_env!("BITCOIN_NETWORK") {
+            Some(network) if matches!(network.as_bytes(), b"mainnet") => "mainnet",
+            Some(network) if matches!(network.as_bytes(), b"testnet4") => "testnet4",
+            Some(network) if matches!(network.as_bytes(), b"signet") => "signet",
+            Some(network) if matches!(network.as_bytes(), b"regtest") => "regtest",
+            None => "mainnet",
+            _ => panic!("Invalid network type"),
+        }
+    }
 };
 
-/// Parses a `BITCOIN_NETWORK` value. An unset value is mainnet; an unknown value panics.
-const fn parse_build_network(value: Option<&str>) -> BuildNetwork {
-    match value {
-        None => BuildNetwork::Mainnet,
-        Some(network) => match network.as_bytes() {
-            b"mainnet" => BuildNetwork::Mainnet,
-            b"testnet4" => BuildNetwork::Testnet4,
-            b"signet" => BuildNetwork::Signet,
-            b"regtest" => BuildNetwork::Regtest,
-            _ => panic!("Unsupported BITCOIN_NETWORK"),
-        },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unset_bitcoin_network_is_mainnet() {
-        assert_eq!(parse_build_network(None), BuildNetwork::Mainnet);
-        for (value, network) in [
-            ("mainnet", BuildNetwork::Mainnet),
-            ("testnet4", BuildNetwork::Testnet4),
-            ("signet", BuildNetwork::Signet),
-            ("regtest", BuildNetwork::Regtest),
-        ] {
-            assert_eq!(parse_build_network(Some(value)), network);
-        }
-        assert!(std::panic::catch_unwind(|| parse_build_network(Some("bitcoin"))).is_err());
-    }
+pub const fn get_network() -> &'static str {
+    NETWORK_TYPE
 }

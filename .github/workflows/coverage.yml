@@ -2,10 +2,6 @@ name: Run Coverage
 
 on: [workflow_dispatch]
 
-permissions:
-  actions: read
-  contents: read
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ (github.ref != 'refs/heads/main') }}
@@ -14,14 +10,11 @@ env:
   CARGO_TERM_COLOR: always
   RUST_LOG: warn
   SP1_PROVER: mock
-  RUST_MIN_STACK: 33554432
 
-  CARGOFLAGS: --workspace --all-targets
-  CARGOFLAGS_ALL_FEATURES: --workspace --all-targets --all-features
 
 jobs:
   coverage:
-    name: Release | All features | Coverage
+    name: Debug coverage
     runs-on: ubicloud-standard-30
 
     env:
@@ -43,10 +36,12 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-prerequisites
       - uses: ./.github/actions/test-prerequisites
-      - uses: taiki-e/install-action@60c08ce81d769135aafd96f96efc85993d9cb8e4 # cargo-llvm-cov
+      - uses: taiki-e/install-action@d7fc31c26763d448f2a8836afda46149eac7705d # cargo-llvm-cov
 
       - name: Create test log directories
         run: mkdir -p test-logs/coverage
@@ -54,13 +49,13 @@ jobs:
       - name: Restore Cargo cache
         uses: ./.github/actions/cargo-cache
         with:
-          key: coverage-ci-release
+          key: coverage-debug
 
       - name: Run coverage
-        run: cargo llvm-cov $CARGOFLAGS_ALL_FEATURES --profile ci-release --lcov --locked --output-path lcov.info -- --test-threads 6
+        run: cargo llvm-cov --locked --workspace --all-targets --all-features --lcov --output-path lcov.info -- --test-threads 6
 
       - name: Upload coverage
-        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           fail_ci_if_error: true # optional (default = false)
           files: ./lcov.info
@@ -68,8 +63,8 @@ jobs:
 
       - name: Upload test logs
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-test-logs
           path: test-logs/coverage/
-          retention-days: 7
+          retention-days: 1

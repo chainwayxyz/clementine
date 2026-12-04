@@ -1,0 +1,45 @@
+name: Collect and Upload Test Diagnostics
+description: Dump failed-test databases and upload diagnostics as separate one-day artifacts
+
+inputs:
+  artifact-prefix:
+    description: Prefix used for the log and database dump artifact names
+    required: true
+  test-output-path:
+    description: Test harness output used to identify failed tests
+    required: true
+  logs-path:
+    description: Path containing test logs
+    required: true
+  database-dumps-path:
+    description: Directory in which to create database dumps
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Dump databases for failed tests
+      if: always()
+      shell: bash
+      env:
+        DATABASE_DUMPS_PATH: ${{ inputs.database-dumps-path }}
+        TEST_OUTPUT_PATH: ${{ inputs.test-output-path }}
+      run: |
+        "$GITHUB_WORKSPACE/scripts/dump_failed_test_dbs.sh" "$DATABASE_DUMPS_PATH" "$TEST_OUTPUT_PATH"
+
+    - name: Upload test logs
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-prefix }}-logs
+        path: ${{ inputs.logs-path }}
+        retention-days: 1
+
+    - name: Upload database dumps
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-prefix }}-db-dumps
+        path: ${{ inputs.database-dumps-path }}
+        if-no-files-found: ignore
+        retention-days: 1

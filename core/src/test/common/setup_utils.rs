@@ -1,255 +1,67 @@
 //! # Testing Utilities
 
-use crate::builder::script::SpendPath;
-use crate::builder::transaction::TransactionType;
 use crate::citrea::CitreaClientT;
-use crate::constants::NON_STANDARD_V3;
-use crate::rpc::clementine::NormalSignatureKind;
+use crate::constants::V3;
+use crate::protocol::ids::TransactionType;
+use crate::protocol::tx::payout::{PayoutInput, PayoutOutput};
 use crate::utils::initialize_logger;
-use crate::utils::NamedEntity;
 use crate::{
-    actor::Actor, builder, config::BridgeConfig, database::Database, errors::BridgeError,
-    extended_bitcoin_rpc::ExtendedBitcoinRpc, musig2::AggregateFromPublicKeys,
+    actor::Actor,
+    config::{BridgeConfig, CitreaSecretKey},
+    database::Database,
+    protocol,
 };
-use crate::{EVMAddress, UTXO};
 use bitcoin::{sighash, taproot};
 use citrea_e2e::bitcoin::DEFAULT_FINALITY_DEPTH;
+use clementine_errors::BridgeError;
+use clementine_extended_rpc::ExtendedBitcoinRpc;
+use clementine_extended_rpc::{start_regtest_node, RegtestNodeConfig};
+use clementine_primitives::{EVMAddress, SECP, UTXO};
 use secrecy::ExposeSecret;
-use std::net::TcpListener;
 
-use super::test_actors::TestActors;
+use super::{test_actors::TestActors, test_aggregator_secret_key, test_security_council};
 
-pub struct WithProcessCleanup(
-    /// Handle to the bitcoind process
-    pub Option<std::process::Child>,
-    /// RPC client
-    pub ExtendedBitcoinRpc,
-    /// Path to the bitcoind debug log file
-    pub std::path::PathBuf,
-    /// Whether to wait indefinitely after test finishes before cleanup (for RPC debugging)
-    pub bool,
-);
-impl WithProcessCleanup {
-    pub fn rpc(&self) -> &ExtendedBitcoinRpc {
-        &self.1
-    }
+pub type WithProcessCleanup = clementine_extended_rpc::RegtestNode;
+
+/// Returns the deterministic Citrea transaction key used by test aggregators.
+pub fn test_citrea_secret_key() -> CitreaSecretKey {
+    "3333333333333333333333333333333333333333333333333333333333333333"
+        .parse()
+        .expect("fixed test Citrea key must be valid")
 }
 
-impl Drop for WithProcessCleanup {
-    fn drop(&mut self) {
-        tracing::info!(
-            "Test bitcoin regtest logs can be found at: {}",
-            self.2.display()
-        );
-
-        if self.3 {
-            tracing::warn!(
-                "Suspending the test to allow inspection of bitcoind. Ctrl-C to exit. {}",
-                self.2.display()
-            );
-            std::thread::sleep(std::time::Duration::from_secs(u64::MAX));
-        }
-        if let Some(ref mut child) = self.0.take() {
-            let _ = child.kill();
-        }
-    }
+/// Returns the X25519 public key paired with the emergency-stop test decryption key.
+pub fn test_emergency_stop_encryption_public_key() -> [u8; 32] {
+    hex::decode("025d32d10ec7b899df4eeb4d80918b7f0a1f2a28f6af24f71aa2a59c69c0d531")
+        .expect("fixed emergency-stop test public key must be hexadecimal")
+        .try_into()
+        .expect("fixed emergency-stop test public key must be 32 bytes")
 }
 
-/// Creates a Bitcoin regtest node for testing, waits for it to start and returns an RPC client.
-///
-/// # Environment Variables
-/// - `BITCOIN_RPC_DEBUG`: If set to a non-empty value, will use port 18443 and connect to an existing
-///   bitcoind instance when available.
-///
-/// # Returns
-/// Returns a `WithProcessCleanup` which contains:
-/// - The bitcoind process handle (if a new instance was started)
-/// - An RPC client connected to the node
-/// - Path to the debug log file
-/// - A flag indicating whether to pause before cleanup
-///
-/// # Important
-/// The returned value MUST NOT be dropped until the test is complete, as dropping it will terminate
-/// the bitcoind process and invalidate the RPC connection. The cleanup is handled automatically when
-/// the returned value is dropped.
+/// Creates a funded Bitcoin regtest node for core tests.
 pub async fn create_regtest_rpc(config: &mut BridgeConfig) -> WithProcessCleanup {
-    use bitcoincore_rpc::RpcApi;
-    use tempfile::TempDir;
-
-    // Create temporary directory for bitcoin data
-    let data_dir = TempDir::new()
-        .expect("Failed to create temporary directory")
-        .keep();
-    let bitcoin_rpc_debug = std::env::var("BITCOIN_RPC_DEBUG").map(|d| !d.is_empty()) == Ok(true);
-
-    // Get available ports for RPC
-    let rpc_port = if bitcoin_rpc_debug {
-        18443
-    } else {
-        get_available_port()
-    };
-
-    config.bitcoin_rpc_url = format!("http://127.0.0.1:{rpc_port}");
-
-    if bitcoin_rpc_debug && TcpListener::bind(format!("127.0.0.1:{rpc_port}")).is_err() {
-        // Bitcoind is already running on port 18443, use existing port.
-        return WithProcessCleanup(
-            None,
-            ExtendedBitcoinRpc::connect(
-                "http://127.0.0.1:18443".into(),
-                config.bitcoin_rpc_user.clone(),
-                config.bitcoin_rpc_password.clone(),
-                None,
-            )
-            .await
-            .unwrap(),
-            data_dir.join("debug.log"),
-            false, // no need to wait after test
-        );
+    let mut node_config = RegtestNodeConfig::new(
+        config.bitcoin_rpc.user.clone(),
+        config.bitcoin_rpc.password.clone(),
+        config.finality_depth,
+    );
+    node_config.initial_blocks = config.test_params.generate_to_address.then_some(110);
+    if config.test_params.accept_non_standard_txs {
+        // Zero-value connectors are dust, so relaying them needs the standardness check off and
+        // the dust threshold at zero.
+        node_config.extra_args.extend([
+            "-acceptnonstdtxn=1".to_string(),
+            "-dustrelayfee=0".to_string(),
+        ]);
     }
 
-    if !bitcoin_rpc_debug {
-        // Per-node credentials make a test fail to authenticate instead of silently using another
-        // test's node that took the same port.
-        let node_id: String = data_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect();
-        config.bitcoin_rpc_user = format!("user{node_id}").into();
-        config.bitcoin_rpc_password = format!("pass{node_id}").into();
-    }
-
-    // Bitcoin node configuration
-    // Construct args for bitcoind
-    let mut args = vec![
-        "-regtest".to_string(),
-        format!("-datadir={}", data_dir.display()),
-        "-listen=0".to_string(),
-        format!("-rpcuser={}", config.bitcoin_rpc_user.expose_secret()),
-        format!(
-            "-rpcpassword={}",
-            config.bitcoin_rpc_password.expose_secret()
-        ),
-        "-wallet=admin".to_string(),
-        "-txindex=1".to_string(),
-        "-fallbackfee=0.00001".to_string(),
-        "-rpcallowip=0.0.0.0/0".to_string(),
-        // Without -rpcbind, bitcoind also binds ::1 and keeps running if only 127.0.0.1 is taken.
-        "-rpcbind=127.0.0.1".to_string(),
-        "-maxtxfee=5".to_string(),
-    ];
-
-    if config.protocol_paramset().bridge_nonstandard {
-        // allow 0 sat non-ephemeral outputs in regtest by not considering them as dust
-        // https://github.com/bitcoin/bitcoin/blob/master/src/policy/policy.cpp
-        args.push("-dustrelayfee=0".to_string());
-    }
-
-    if config.test_params.mine_0_fee_txs {
-        // allow mining of 0-fee transactions
-        args.push("-minrelaytxfee=0".to_string());
-        args.push("-acceptnonstdtxn=1".to_string());
-        args.push("-blockmintxfee=0".to_string());
-    }
-
-    // Create log file in temp directory
-    let log_file = data_dir.join("debug.log");
-    let log_file_path = log_file
-        .to_str()
-        .expect("Failed to convert log file path to string");
-
-    if bitcoin_rpc_debug {
-        tracing::warn!("Bitcoind logs are available at {}", log_file_path);
-    }
-
-    // `get_available_port` releases the port before bitcoind binds it, so another process can take
-    // it. Retry on a fresh port when bitcoind exits or its RPC does not come up.
-    const START_ATTEMPTS: usize = 5;
-    let mut rpc_port = rpc_port;
-    let mut attempt = 1;
-    let (process, client) = loop {
-        // Start bitcoind process with log redirection
-        let mut process = std::process::Command::new("bitcoind")
-            .args(&args)
-            .arg(format!("-rpcport={rpc_port}"))
-            .arg(format!("-debuglogfile={log_file_path}"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("Failed to start bitcoind");
-
-        if let Some(client) = wait_for_bitcoind_rpc(&mut process, config).await {
-            break (process, client);
-        }
-        let _ = process.kill();
-        let _ = process.wait();
-        if bitcoin_rpc_debug || attempt >= START_ATTEMPTS {
-            panic!(
-                "Bitcoin node failed to start after {attempt} attempts, logs: {}",
-                log_file.display()
-            );
-        }
-        tracing::warn!(attempt, rpc_port, "Bitcoin node failed to start, retrying");
-        attempt += 1;
-        rpc_port = get_available_port();
-        config.bitcoin_rpc_url = format!("http://127.0.0.1:{rpc_port}");
-    };
-
-    // Get and print bitcoind version
-    let network_info = client
-        .get_network_info()
+    let node = start_regtest_node(node_config)
         .await
-        .expect("Failed to get network info");
-    tracing::info!("Using bitcoind version: {}", network_info.version);
-
-    // // Create wallet
-    client
-        .create_wallet("admin", None, None, None, None)
-        .await
-        .expect("Failed to create wallet");
-
-    // Generate blocks
-    let address = client
-        .get_new_address(None, None)
-        .await
-        .expect("Failed to get new address");
-
-    if config.test_params.generate_to_address {
-        client
-            .generate_to_address(201, address.assume_checked_ref())
-            .await
-            .expect("Failed to generate blocks");
-    }
-
-    WithProcessCleanup(Some(process), client.clone(), log_file, bitcoin_rpc_debug)
-}
-
-/// Polls the RPC of a started bitcoind up to 30 times, 1 second apart. Returns `None` if bitcoind
-/// exits or its RPC does not respond.
-async fn wait_for_bitcoind_rpc(
-    process: &mut std::process::Child,
-    config: &BridgeConfig,
-) -> Option<ExtendedBitcoinRpc> {
-    for _ in 0..30 {
-        if !matches!(process.try_wait(), Ok(None)) {
-            return None;
-        }
-        if let Ok(client) = ExtendedBitcoinRpc::connect(
-            config.bitcoin_rpc_url.clone(),
-            config.bitcoin_rpc_user.clone(),
-            config.bitcoin_rpc_password.clone(),
-            None,
-        )
-        .await
-        {
-            return Some(client);
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    None
+        .unwrap_or_else(|error| panic!("Failed to create Bitcoin regtest RPC: {error}"));
+    config.bitcoin_rpc.url = node.wallet_rpc_url().to_owned();
+    config.bitcoin_rpc.user = node.rpc_user().clone();
+    config.bitcoin_rpc.password = node.rpc_password().clone();
+    node
 }
 
 /// Creates a temporary database for testing, using current thread's name as the
@@ -279,13 +91,15 @@ pub async fn create_test_config_with_thread_name() -> BridgeConfig {
         .expect("Failed to initialize logger");
 
     let mut config = BridgeConfig {
-        db_name: handle.to_string(),
         citrea_rpc_url: handle.to_string(),
-        ..Default::default()
+        aggregator_xonly_pk: test_aggregator_secret_key().x_only_public_key(&SECP).0,
+        ..BridgeConfig::default_regtest_config()
     };
-    let mut new_paramset = config.protocol_paramset().clone();
-    new_paramset.finality_depth = DEFAULT_FINALITY_DEPTH as u32;
-    config.protocol_paramset = Box::leak(Box::new(new_paramset));
+    config.postgres.dbname = handle.to_string();
+    config.security_council = test_security_council(&config);
+
+    config.finality_depth = clementine_config::FinalityDepth::new(DEFAULT_FINALITY_DEPTH as u32)
+        .expect("citrea-e2e finality depth is at least 1");
 
     initialize_database(&config).await;
 
@@ -305,39 +119,37 @@ pub async fn create_test_config_with_thread_name() -> BridgeConfig {
 pub async fn initialize_database(config: &BridgeConfig) {
     // use a temporary config to connect to postgres maintenance db to drop and create the database
     let mut temp_config = config.clone();
-    temp_config.db_name = "postgres".to_string();
+    temp_config.postgres.dbname = "postgres".to_string();
     let db = Database::new(&temp_config).await.unwrap();
     let conn = db.get_pool();
 
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {}", config.db_name))
-        .execute(&conn)
-        .await
-        .expect("Failed to drop database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {}",
+        config.postgres.dbname
+    )))
+    .execute(&conn)
+    .await
+    .expect("Failed to drop database");
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE DATABASE {} WITH OWNER {}",
-        config.db_name,
-        config.db_user.expose_secret()
-    ))
+        config.postgres.dbname,
+        config.postgres.user.expose_secret()
+    )))
     .execute(&conn)
     .await
     .expect("Failed to create database");
 
     conn.close().await;
 
-    Database::run_schema_script(config, true)
+    Database::run_schema_script(config)
         .await
         .expect("Failed to run schema script");
 }
 
-/// Starts operators, verifiers, aggregator and watchtower servers.
+/// Starts operators, signers, aggregator and watchtower servers.
 ///
-/// Uses Unix sockets with temporary files for communication between services.
-///
-/// # Returns
-///
-/// Returns a tuple of vectors of clients, handles, and socket paths for the
-/// verifiers, operators, aggregator and watchtowers, along with shutdown channels.
+/// Uses TCP/TLS for communication between services.
 pub async fn create_actors<C: CitreaClientT>(config: &BridgeConfig) -> TestActors<C> {
     TestActors::new(config)
         .await
@@ -352,20 +164,18 @@ pub async fn create_actors<C: CitreaClientT>(config: &BridgeConfig) -> TestActor
 pub fn get_deposit_address(
     config: &BridgeConfig,
     evm_address: EVMAddress,
-    verifiers_public_keys: Vec<bitcoin::secp256k1::PublicKey>,
+    mut signer_xonly_pks: Vec<bitcoin::XOnlyPublicKey>,
 ) -> Result<(bitcoin::Address, bitcoin::taproot::TaprootSpendInfo), BridgeError> {
     let signer = Actor::new(config.secret_key, config.protocol_paramset().network);
+    signer_xonly_pks.sort_unstable();
 
-    let nofn_xonly_pk = bitcoin::XOnlyPublicKey::from_musig2_pks(verifiers_public_keys, None)
-        .expect("Failed to create xonly pk");
-
-    builder::address::generate_deposit_address(
-        nofn_xonly_pk,
+    crate::protocol::deposit::DepositSpendTree::from_base_deposit(
+        signer_xonly_pks,
         signer.address.as_unchecked(),
         evm_address,
-        config.protocol_paramset().network,
         config.protocol_paramset().user_takes_after,
     )
+    .and_then(|tree| tree.taproot_address(config.protocol_paramset().network))
 }
 
 /// Generates withdrawal transaction and signs it with `SinglePlusAnyoneCanPay`.
@@ -383,6 +193,16 @@ pub async fn generate_withdrawal_transaction_and_signature(
     withdrawal_address: &bitcoin::Address,
     withdrawal_amount: bitcoin::Amount,
 ) -> (UTXO, bitcoin::TxOut, taproot::Signature) {
+    let dust_utxo = generate_withdrawal_utxo(config, rpc).await;
+    let (txout, sig) =
+        sign_withdrawal_output(config, &dust_utxo, withdrawal_address, withdrawal_amount);
+    (dust_utxo, txout, sig)
+}
+
+pub(crate) async fn generate_withdrawal_utxo(
+    config: &BridgeConfig,
+    rpc: &ExtendedBitcoinRpc,
+) -> UTXO {
     let signer = Actor::new(config.secret_key, config.protocol_paramset().network);
 
     const WITHDRAWAL_EMPTY_UTXO_SATS: bitcoin::Amount = bitcoin::Amount::from_sat(550);
@@ -392,123 +212,59 @@ pub async fn generate_withdrawal_transaction_and_signature(
         .await
         .expect("Failed to send to address");
 
-    let dust_utxo = UTXO {
+    UTXO {
         outpoint: dust_outpoint,
         txout: bitcoin::TxOut {
             value: WITHDRAWAL_EMPTY_UTXO_SATS,
             script_pubkey: signer.address.script_pubkey(),
         },
-    };
+    }
+}
 
-    let txin = builder::transaction::input::SpendableTxIn::new(
-        dust_utxo.outpoint,
-        dust_utxo.txout.clone(),
-        vec![],
-        None,
-    );
+pub(crate) fn sign_withdrawal_output(
+    config: &BridgeConfig,
+    dust_utxo: &UTXO,
+    withdrawal_address: &bitcoin::Address,
+    withdrawal_amount: bitcoin::Amount,
+) -> (bitcoin::TxOut, taproot::Signature) {
+    let signer = Actor::new(config.secret_key, config.protocol_paramset().network);
+    let txin =
+        protocol::SpendableTxIn::new(dust_utxo.outpoint, dust_utxo.txout.clone(), vec![], None);
     let txout = bitcoin::TxOut {
         value: withdrawal_amount,
         script_pubkey: withdrawal_address.script_pubkey(),
     };
-    let unspent_txout = builder::transaction::output::UnspentTxOut::from_partial(txout.clone());
+    let unspent_txout = protocol::UnspentTxOut::from_partial(txout.clone());
 
-    let tx = builder::transaction::TxHandlerBuilder::new(TransactionType::Payout)
-        .with_version(NON_STANDARD_V3)
+    let tx = protocol::TxHandlerBuilder::new(TransactionType::Payout)
+        .with_version(V3)
         .add_input(
-            NormalSignatureKind::NotStored,
+            PayoutInput::WithdrawalUtxo,
             txin,
-            SpendPath::KeySpend,
-            builder::transaction::DEFAULT_SEQUENCE,
+            protocol::DEFAULT_SEQUENCE,
+            crate::protocol::spec::SpendSpec::key_spend(
+                sighash::TapSighashType::SinglePlusAnyoneCanPay,
+            ),
         )
-        .add_output(unspent_txout.clone())
+        .add_output(PayoutOutput::User, unspent_txout.clone())
         .finalize();
 
     let sighash = tx
-        .calculate_sighash_txin(0, sighash::TapSighashType::SinglePlusAnyoneCanPay)
+        .tap_sighash_for_input(PayoutInput::WithdrawalUtxo)
         .expect("Failed to calculate sighash");
 
     let sig = signer
-        .sign_with_tweak_data(sighash, builder::sighash::TapTweakData::KeyPath(None), None)
+        .sign_with_tweak_data(
+            sighash,
+            protocol::sighash::TapTweakData::KeyPath(None),
+            None,
+        )
         .expect("Failed to sign");
 
-    (
-        dust_utxo,
-        txout,
-        taproot::Signature {
-            signature: sig,
-            sighash_type: sighash::TapSighashType::SinglePlusAnyoneCanPay,
-        },
-    )
-}
+    let sig = taproot::Signature {
+        signature: sig,
+        sighash_type: sighash::TapSighashType::SinglePlusAnyoneCanPay,
+    };
 
-/// Helper to get a dynamically assigned free port.
-pub fn get_available_port() -> u16 {
-    use std::net::TcpListener;
-    TcpListener::bind("127.0.0.1:0")
-        .expect("Could not bind to an available port")
-        .local_addr()
-        .expect("Could not get local address")
-        .port()
-}
-
-// Mock implementation of the Owner trait for testing
-#[derive(Debug, Clone, Default)]
-pub struct MockOwner {
-    #[cfg(feature = "automation")]
-    cached_duties: std::sync::Arc<tokio::sync::Mutex<Vec<crate::states::Duty>>>,
-}
-
-#[allow(unused_variables)]
-impl PartialEq for MockOwner {
-    fn eq(&self, other: &Self) -> bool {
-        true // all mock owners are equal
-    }
-}
-
-impl NamedEntity for MockOwner {
-    const ENTITY_NAME: &'static str = "test_owner";
-    const TX_SENDER_CONSUMER_ID: &'static str = "test_tx_sender";
-    const FINALIZED_BLOCK_CONSUMER_ID_NO_AUTOMATION: &'static str =
-        "test_finalized_block_no_automation";
-    const LCP_SYNCER_CONSUMER_ID: &'static str = "test_lcp_syncer";
-    const FINALIZED_BLOCK_CONSUMER_ID_AUTOMATION: &'static str = "test_finalized_block_automation";
-}
-
-#[cfg(feature = "automation")]
-mod states {
-    use super::*;
-    use crate::builder::transaction::{ContractContext, TransactionType, TxHandler};
-    use crate::database::DatabaseTransaction;
-    use crate::states::context::DutyResult;
-    use crate::states::{Duty, Owner};
-    use std::collections::BTreeMap;
-    use tonic::async_trait;
-
-    // Implement the Owner trait for MockOwner
-    #[async_trait]
-    impl Owner for MockOwner {
-        async fn handle_duty(
-            &self,
-            _dbtx: DatabaseTransaction<'_, '_>,
-            duty: Duty,
-        ) -> Result<DutyResult, BridgeError> {
-            let result = match &duty {
-                Duty::CheckIfKickoffMalicious { .. } => {
-                    DutyResult::CheckIfKickoffMalicious { challenged: false }
-                }
-                _ => DutyResult::Handled,
-            };
-            self.cached_duties.lock().await.push(duty);
-            Ok(result)
-        }
-
-        async fn create_txhandlers(
-            &self,
-            _dbtx: DatabaseTransaction<'_, '_>,
-            _tx_type: TransactionType,
-            _contract_context: ContractContext,
-        ) -> Result<BTreeMap<TransactionType, TxHandler>, BridgeError> {
-            Ok(BTreeMap::new())
-        }
-    }
+    (txout, sig)
 }
